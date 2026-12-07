@@ -138,3 +138,15 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
   - `composer validate --strict` → `./composer.json is valid`
   - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
   - `vendor/bin/phpunit --testdox` → **OK (43 tests, 531 assertions)** in `1.847s` (peak 18.00 MB).
+
+---
+
+## M6 — Generic `TcpServer` & Symmetric WebSocket Control Hooks (`completed`, released as `v0.6.0`)
+
+### Tasks
+- [x] `WebSocketConnection::onPing()`: symmetric control-frame hook complementing `onPong()`, allowing heartbeat observation while keeping automatic RFC 6455 Pong (or returning `false` to customize Pong).
+- [x] `TcpServer` + `ServiceDefinition::tcp()`: Fiber-native generic TCP server (`SO_REUSEPORT`, `maxConnections`, per-connection Fiber, `AbortSignal` graceful drain) managed seamlessly by `WorkerSupervisor::multi()`.
+
+### Evidence
+- Commits: `0fecc62` (`onPing`), `bb305cd` (`TcpServer` + `ServiceDefinition::tcp()`).
+- Verification: `composer validate --strict`, `php -l`, `vendor/bin/phpunit` → **OK (47 tests, 566 assertions)** in `1.831s`.

@@ -9,7 +9,7 @@ namespace Owner888\Server\Process;
  */
 final class ProcessDisplay
 {
-    public const string VERSION = '0.5.0';
+    public const string VERSION = '0.6.0';
 
     /**
      * Detect the active `owner888/php-async` I/O backend name for display.
