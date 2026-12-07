@@ -4,29 +4,29 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 
 ---
 
-## M0 — Repository & Engineering Baseline (`completed` upon push)
+## M0 — Repository & Engineering Baseline (`completed`)
 
 ### Tasks
 - [x] Initialize `owner888/php-server` directory, `composer.json`, `phpunit.xml.dist`, `LICENSE`, `.gitignore`, GitHub Actions CI.
 - [x] Write `README.md` (Vision & Scope), `AGENTS.md` (Rules), `docs/architecture.md` (Architecture & Decisions), `ROADMAP.md` (Milestones).
-- [ ] Publish repository to `https://github.com/owner888/php-server` via `gh`.
+- [x] Publish repository to `https://github.com/owner888/php-server` via `gh`.
 
 ### Acceptance Gate
 - `composer validate --strict` passes.
-- Repository exists at `owner888/php-server` with initial commit pushed.
+- Repository exists at `owner888/php-server` with initial commit pushed (`3258f9f`).
 
 ---
 
-## M1 — Fiber-Native HTTP/1.1 Core Server (`in_progress`, target `v0.1.0`)
+## M1 — Fiber-Native HTTP/1.1 Core Server (`completed`, released as `v0.1.0`)
 
 ### Tasks
-- [ ] `ServerConfig`: host, port, timeouts (`headerTimeout`, `bodyTimeout`, `writeTimeout`, `idleTimeout`), limits (`maxHeaderBytes`, `maxBodyBytes`, `maxConnections`), `backlog`, `reusePort`.
-- [ ] `Connection`: non-blocking TCP connection wrapper over `owner888/php-async` `Loop::scheduler()` with Fiber-suspending `read()` / `write()` (native backpressure), buffered reader, peer address, `AbortSignal`, and clean `close()`.
-- [ ] `Request` & `RequestBody` & `HttpParser`: strict HTTP/1.1 request parsing, query string & case-insensitive header lookup, `Content-Length` and `Transfer-Encoding: chunked` streaming `Generator` body, RFC 9112 smuggling & limit guards (`400`/`413`/`431`).
-- [ ] `ResponseWriter`: `status()`, `header()`, `send()`, `text()`, `json()`, `write()` (auto chunked), `stream(iterable)` (with backpressure & early-exit cleanup), `sse(iterable)` (close-delimited with `X-Accel-Buffering: no`), `file()` (constant-memory chunked/fixed-length streaming with `Content-Length` & fast extension MIME table), `end()`.
-- [ ] `HttpServer`: TCP listener (`stream_socket_server` + `SO_REUSEPORT` support), Fiber accept loop, Keep-Alive loop, error isolation (`500` on uncaught pre-header exceptions; safe close on mid-stream failure), graceful `stop()` draining active connections.
-- [ ] Real TCP loopback test suite covering all protocol, streaming, backpressure, cancellation, file transfer, security limit, and graceful shutdown behaviors.
-- [ ] Local benchmark comparing `php-server` vs Workerman 5.x (latency, throughput, memory).
+- [x] `ServerConfig`: host, port, timeouts (`headerTimeout`, `bodyTimeout`, `writeTimeout`, `idleTimeout`, `drainTimeout`), limits (`maxHeaderBytes`, `maxBodyBytes`, `maxConnections`), `backlog`, `reusePort`.
+- [x] `Connection`: non-blocking TCP connection wrapper over `owner888/php-async` `Loop::scheduler()` with Fiber-suspending `read()` / `write()` (native backpressure), buffered reader, peer address, `AbortSignal`, and watcher-safe `close()`.
+- [x] `Request` & `RequestBody` & `HttpParser`: strict HTTP/1.1 request parsing, query string & case-insensitive header lookup, `Content-Length` and `Transfer-Encoding: chunked` streaming `Generator` body, RFC 9112 smuggling & limit guards (`400`/`413`/`431`/`505`).
+- [x] `ResponseWriter`: `status()`, `header()`, `addHeader()`, `send()`, `text()`, `json()`, `write()` (auto chunked), `stream(iterable)` (with backpressure & early-exit cleanup), `sse(iterable)` (close-delimited with `X-Accel-Buffering: no`), `file()` (constant-memory fixed `Content-Length` streaming & fast extension MIME table), `end()`.
+- [x] `HttpServer`: TCP listener (`stream_socket_server` + `SO_REUSEPORT` support), Fiber accept loop, Keep-Alive loop, error isolation (`500` on uncaught pre-header exceptions; safe close on mid-stream failure), `maxConnections` 503 guard, graceful `stop()` draining active connections.
+- [x] Real TCP loopback test suite covering all protocol, streaming, backpressure, cancellation, file transfer, security limit, concurrency, and graceful shutdown behaviors.
+- [x] Local benchmark comparing `php-server` vs Workerman 5.2.4 (Fiber + Revolt).
 
 ### Acceptance Gate
 - `composer validate --strict` passes.
@@ -35,7 +35,15 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 - Evidence and benchmark numbers recorded below and in `docs/architecture.md`.
 
 ### Evidence
-- _Pending M1 implementation and test run._
+- Environment: macOS (Darwin 27.0.0), PHP 8.6.0 NTS (JIT off), `owner888/php-async v1.1.0` (`Io\Poll\Context` / kqueue).
+- Verification commands:
+  - `composer validate --strict` → `./composer.json is valid`
+  - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`, zero warnings
+  - `vendor/bin/phpunit --testdox` → **OK (12 tests, 69 assertions)** in `0.190s` (peak 18.00 MB), all over real loopback TCP sockets.
+- Same-machine single-worker benchmark (`8` concurrent Keep-Alive clients × `500` JSON requests = `4000` req; `10` × `4 MB` chunked stream):
+  - `owner888/php-server` (PHP 8.6 `Io\Poll` + Fiber): **62,101 req/s** (`0.064s`) | 4 MB stream: **1.18 ms/req**
+  - `Workerman 5.2.4` (Fiber + Revolt `IoPollDriver`, bare `onMessage`): **89,308 req/s** (`0.045s`) | 4 MB stream: **1.20 ms/req**
+  - Limitations: single-worker loopback only; Workerman caches identical raw request headers across synthetic repeats (`Http::input` static cache), whereas `php-server` parses every request freshly and still calls `set_error_handler` per stream syscall (candidate hot-path optimization for a future minor release).
 
 ---
 
