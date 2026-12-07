@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Owner888\Server\Process;
 
 use Closure;
+use InvalidArgumentException;
+use Owner888\Async\AbortController;
 use Owner888\Async\Async;
 use Owner888\Async\Loop;
 use Owner888\Server\Http\HttpServer;
@@ -16,19 +18,40 @@ use Throwable;
 /**
  * Multi-process Master/Worker supervisor using `pcntl_fork` and `SO_REUSEPORT`.
  *
+ * Supports both single-service HTTP/WebSocket deployments and multi-service topologies
+ * (multiple HTTP/WS ports plus custom background workers under one Master process).
+ *
  * Design invariants:
- * - The master process NEVER opens the listening socket or creates an `Io\Poll` / `Loop` instance,
+ * - The master process NEVER opens listening sockets or creates an `Io\Poll` / `Loop` instance,
  *   preventing kqueue/epoll fd corruption across `fork()`.
- * - Each worker resets `Loop`, runs optional `$onWorkerStart`, binds its own `SO_REUSEPORT` socket,
+ * - Each worker resets `Loop`, installs native zero-polling `Loop::onSignal()` handlers,
+ *   runs optional `$onWorkerStart`, binds its own `SO_REUSEPORT` socket (for HTTP/WS services),
  *   signals readiness to master over a Unix socketpair, then serves in `Async::run()`.
  * - Crashed workers are reaped immediately (no zombies) and automatically respawned with backoff.
+ * - `SIGUSR2` refreshes an atomic JSON status snapshot next to the PID file for `status` inspection.
  */
 final class WorkerSupervisor
 {
-    /** @var array<int, array{pid: int, index: int, generation: int, stopping: bool, stopSentAt: float}> */
+    /** @var list<ServiceDefinition> */
+    private readonly array $services;
+
+    /**
+     * @var array<int, array{
+     *   pid: int,
+     *   serviceKey: int,
+     *   service: string,
+     *   protocol: string,
+     *   listen: string,
+     *   index: int,
+     *   generation: int,
+     *   stopping: bool,
+     *   stopSentAt: float,
+     *   drainTimeout: float
+     * }>
+     */
     private array $workers = [];
 
-    /** @var list<array{index: int, dueAt: float}> */
+    /** @var list<array{serviceKey: int, index: int, dueAt: float}> */
     private array $pendingRespawns = [];
 
     private int $generation = 1;
@@ -37,24 +60,98 @@ final class WorkerSupervisor
 
     private bool $reloadRequested = false;
 
+    private bool $statusRequested = false;
+
+    private int $startedAt = 0;
+
+    private string $eventLoopName = 'stream-select';
+
     private ?PidFile $pidFile = null;
 
+    private ?string $statusFile = null;
+
     /**
-     * @param Closure(Request, ResponseWriter): void $handler
+     * @param ?Closure(Request, ResponseWriter): void $handler Single-service HTTP/WS handler (omit when passing `$services`)
      * @param ?Closure(int): void $onWorkerStart Called inside each worker after fork and before listen()
      * @param ?Closure(Throwable, ?Request): void $onError
      * @param ?Closure(string): void $onLog
+     * @param ?list<ServiceDefinition> $services Multi-service definitions (use `WorkerSupervisor::multi()` for clarity)
      */
     public function __construct(
-        private readonly Closure $handler,
+        ?Closure $handler = null,
         public readonly SupervisorConfig $config = new SupervisorConfig(),
-        private readonly ?Closure $onWorkerStart = null,
-        private readonly ?Closure $onError = null,
+        ?Closure $onWorkerStart = null,
+        ?Closure $onError = null,
         private readonly ?Closure $onLog = null,
+        ?array $services = null,
+        private readonly ?string $scriptName = null,
     ) {
+        if ($services !== null) {
+            if ($services === []) {
+                throw new InvalidArgumentException('WorkerSupervisor requires at least one ServiceDefinition');
+            }
+            $normalized = [];
+            foreach ($services as $svc) {
+                if (!$svc instanceof ServiceDefinition) {
+                    throw new InvalidArgumentException('Every service must be an instance of ServiceDefinition');
+                }
+                $normalized[] = $svc;
+            }
+            $this->services = $normalized;
+        } elseif ($handler !== null) {
+            $this->services = [
+                ServiceDefinition::http(
+                    name: 'http',
+                    server: $this->config->server,
+                    handler: $handler,
+                    count: $this->config->workers,
+                    protocol: 'http',
+                    onWorkerStart: $onWorkerStart,
+                    onError: $onError,
+                ),
+            ];
+        } else {
+            throw new InvalidArgumentException('WorkerSupervisor requires either a handler or a non-empty services list');
+        }
+
         if ($this->config->pidFile !== null) {
             $this->pidFile = new PidFile($this->config->pidFile);
+            $this->statusFile = $this->config->pidFile . '.status.json';
         }
+    }
+
+    /**
+     * Create a supervisor managing multiple named service groups under one Master process.
+     *
+     * @param list<ServiceDefinition> $services
+     * @param ?Closure(string): void $onLog
+     */
+    public static function multi(
+        array $services,
+        SupervisorConfig $config = new SupervisorConfig(),
+        ?Closure $onLog = null,
+        ?string $scriptName = null,
+    ): self {
+        return new self(
+            handler: null,
+            config: $config,
+            onLog: $onLog,
+            services: $services,
+            scriptName: $scriptName,
+        );
+    }
+
+    /**
+     * @return list<ServiceDefinition>
+     */
+    public function services(): array
+    {
+        return $this->services;
+    }
+
+    public function statusFilePath(): ?string
+    {
+        return $this->statusFile;
     }
 
     /**
@@ -69,25 +166,45 @@ final class WorkerSupervisor
         }
 
         $this->pidFile?->acquire();
+        $this->startedAt = time();
+        $this->eventLoopName = ProcessDisplay::detectEventLoop();
+
+        $script = $this->scriptName ?? (is_string($GLOBALS['argv'][0] ?? null) ? $GLOBALS['argv'][0] : 'server.php');
+        ProcessDisplay::setProcessTitle("php-server: master process start_file={$script}");
 
         try {
             $this->installMasterSignals();
 
-            for ($i = 0; $i < $this->config->workers; $i++) {
-                $this->spawnWorker($i, $this->generation);
+            foreach ($this->services as $serviceKey => $svc) {
+                for ($i = 0; $i < $svc->count; $i++) {
+                    $this->spawnWorker($serviceKey, $i, $this->generation);
+                }
             }
 
-            $this->log(sprintf(
-                'Master PID %d started %d worker(s) on %s (gen %d)',
-                (int) getmypid(),
-                count($this->workers),
-                $this->config->server->bindUri(),
-                $this->generation,
-            ));
+            $this->writeStatusSnapshot();
+
+            if (count($this->services) === 1) {
+                $this->log(sprintf(
+                    'Master PID %d started %d worker(s) on %s (gen %d)',
+                    (int) getmypid(),
+                    count($this->workers),
+                    $this->services[0]->listenDisplay(),
+                    $this->generation,
+                ));
+            } else {
+                $this->log(sprintf(
+                    'Master PID %d started %d worker(s) across %d service(s) (gen %d)',
+                    (int) getmypid(),
+                    count($this->workers),
+                    count($this->services),
+                    $this->generation,
+                ));
+            }
 
             $this->superviseLoop();
         } finally {
             $this->shutdownAllWorkers();
+            $this->removeStatusSnapshot();
             $this->pidFile?->release();
         }
     }
@@ -110,6 +227,14 @@ final class WorkerSupervisor
         }
     }
 
+    /**
+     * Request an immediate refresh of the `.status.json` snapshot (safe to invoke from signal handler).
+     */
+    public function requestStatusSnapshot(): void
+    {
+        $this->statusRequested = true;
+    }
+
     private function superviseLoop(): void
     {
         while (!$this->stopping) {
@@ -120,9 +245,16 @@ final class WorkerSupervisor
                 $this->performRollingReload();
             }
 
-            $this->reapChildren();
-            $this->processPendingRespawns();
+            $changed = $this->reapChildren();
+            if ($this->processPendingRespawns()) {
+                $changed = true;
+            }
             $this->enforceStopDeadlines();
+
+            if ($this->statusRequested || $changed) {
+                $this->statusRequested = false;
+                $this->writeStatusSnapshot();
+            }
 
             if ($this->stopping) {
                 break;
@@ -145,12 +277,14 @@ final class WorkerSupervisor
         $this->log("Rolling reload initiated -> generation {$nextGen} (replacing " . count($oldPids) . ' worker(s))');
 
         $newReady = 0;
-        for ($i = 0; $i < $this->config->workers; $i++) {
-            try {
-                $this->spawnWorker($i, $nextGen);
-                $newReady++;
-            } catch (Throwable $e) {
-                $this->log("Failed to spawn generation {$nextGen} worker #{$i}: " . $e->getMessage());
+        foreach ($this->services as $serviceKey => $svc) {
+            for ($i = 0; $i < $svc->count; $i++) {
+                try {
+                    $this->spawnWorker($serviceKey, $i, $nextGen);
+                    $newReady++;
+                } catch (Throwable $e) {
+                    $this->log("Failed to spawn generation {$nextGen} worker {$svc->name} #{$i}: " . $e->getMessage());
+                }
             }
         }
 
@@ -167,10 +301,14 @@ final class WorkerSupervisor
                 posix_kill($oldPid, SIGTERM);
             }
         }
+
+        $this->writeStatusSnapshot();
     }
 
-    private function spawnWorker(int $index, int $generation): int
+    private function spawnWorker(int $serviceKey, int $index, int $generation): int
     {
+        $svc = $this->services[$serviceKey];
+
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
         if ($pair === false) {
             throw new ServerError('Failed to create worker readiness socketpair');
@@ -186,7 +324,7 @@ final class WorkerSupervisor
 
         if ($pid === 0) {
             fclose($parentSock);
-            $this->runWorkerProcess($index, $childSock);
+            $this->runWorkerProcess($svc, $index, $childSock);
             exit(0);
         }
 
@@ -205,35 +343,44 @@ final class WorkerSupervisor
             $detail = is_string($line) ? trim($line) : 'timed out waiting for readiness';
             posix_kill($pid, SIGKILL);
             pcntl_waitpid($pid, $status);
-            throw new ServerError("Worker #{$index} (PID {$pid}) failed to start: {$detail}");
+            throw new ServerError("Worker {$svc->name} #{$index} (PID {$pid}) failed to start: {$detail}");
         }
 
         $this->workers[$pid] = [
             'pid' => $pid,
+            'serviceKey' => $serviceKey,
+            'service' => $svc->name,
+            'protocol' => $svc->protocol,
+            'listen' => $svc->listenDisplay(),
             'index' => $index,
             'generation' => $generation,
             'stopping' => false,
             'stopSentAt' => 0.0,
+            'drainTimeout' => ($svc->server ?? $this->config->server)->drainTimeout,
         ];
 
         return $pid;
     }
 
     /** @param resource $readySock */
-    private function runWorkerProcess(int $index, mixed $readySock): void
+    private function runWorkerProcess(ServiceDefinition $svc, int $index, mixed $readySock): void
     {
         Loop::reset();
+        ProcessDisplay::setProcessTitle("php-server: worker process {$svc->name} #{$index} {$svc->listenDisplay()}");
 
         // Reset inherited master handlers before installing worker-native Loop signal watchers
         pcntl_signal(SIGUSR1, SIG_IGN);
+        pcntl_signal(SIGUSR2, SIG_IGN);
         pcntl_signal(SIGHUP, SIG_IGN);
 
         $loop = Loop::get();
         $stopRequested = false;
         $server = null;
+        $abort = new AbortController();
 
-        $onStop = static function () use (&$stopRequested, &$server): void {
+        $onStop = static function () use (&$stopRequested, &$server, $abort): void {
             $stopRequested = true;
+            $abort->abort('Worker stopping');
             if ($server instanceof HttpServer) {
                 $server->stop();
             }
@@ -244,25 +391,39 @@ final class WorkerSupervisor
         $intId = $loop->onSignal(SIGINT, $onStop);
 
         try {
-            if ($this->onWorkerStart !== null) {
-                ($this->onWorkerStart)($index);
+            if ($svc->onWorkerStart !== null) {
+                ($svc->onWorkerStart)($index);
             }
 
-            $server = new HttpServer($this->handler, $this->config->server, $this->onError);
-            $server->listen();
+            if ($svc->handler !== null) {
+                $server = new HttpServer($svc->handler, $svc->server ?? $this->config->server, $svc->onError);
+                $server->listen();
 
-            fwrite($readySock, 'READY:' . getmypid() . "\n");
-            fclose($readySock);
+                fwrite($readySock, 'READY:' . getmypid() . "\n");
+                fclose($readySock);
 
-            if (!$stopRequested) {
-                Async::run(static function () use ($server): void {
-                    $server->serve();
-                });
+                if (!$stopRequested) {
+                    Async::run(static function () use ($server): void {
+                        $server->serve();
+                    });
+                }
+            } elseif ($svc->runner !== null) {
+                fwrite($readySock, 'READY:' . getmypid() . "\n");
+                fclose($readySock);
+
+                if (!$stopRequested) {
+                    $runner = $svc->runner;
+                    Async::run(static function () use ($runner, $index, $abort): void {
+                        $runner($index, $abort->signal);
+                    });
+                }
             }
         } catch (Throwable $e) {
             if (is_resource($readySock)) {
                 fwrite($readySock, 'ERROR:' . str_replace(["\r", "\n"], ' ', $e->getMessage()) . "\n");
                 fclose($readySock);
+            } else {
+                $this->log("Worker {$svc->name} #{$index} (PID " . getmypid() . ') crashed: ' . $e->getMessage());
             }
             exit(1);
         } finally {
@@ -273,8 +434,9 @@ final class WorkerSupervisor
         exit(0);
     }
 
-    private function reapChildren(): void
+    private function reapChildren(): bool
     {
+        $reaped = false;
         while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
             $info = $this->workers[$pid] ?? null;
             unset($this->workers[$pid]);
@@ -282,58 +444,68 @@ final class WorkerSupervisor
             if ($info === null) {
                 continue;
             }
+            $reaped = true;
 
             if ($info['stopping'] || $this->stopping || $info['generation'] !== $this->generation) {
-                $this->log("Worker #{$info['index']} (PID {$pid}, gen {$info['generation']}) exited cleanly");
+                $this->log("Worker {$info['service']} #{$info['index']} (PID {$pid}, gen {$info['generation']}) exited cleanly");
                 continue;
             }
 
             $exitCode = pcntl_wifexited($status) ? pcntl_wexitstatus($status) : -1;
             $signal = pcntl_wifsignaled($status) ? pcntl_wtermsig($status) : 0;
-            $this->log("Worker #{$info['index']} (PID {$pid}) exited unexpectedly (code={$exitCode}, signal={$signal}); scheduling respawn");
+            $this->log("Worker {$info['service']} #{$info['index']} (PID {$pid}) exited unexpectedly (code={$exitCode}, signal={$signal}); scheduling respawn");
 
             $this->pendingRespawns[] = [
+                'serviceKey' => $info['serviceKey'],
                 'index' => $info['index'],
                 'dueAt' => microtime(true) + $this->config->restartBackoff,
             ];
         }
+
+        return $reaped;
     }
 
-    private function processPendingRespawns(): void
+    private function processPendingRespawns(): bool
     {
         if ($this->stopping || $this->pendingRespawns === []) {
-            return;
+            return false;
         }
 
         $now = microtime(true);
         $remaining = [];
+        $respawned = false;
         foreach ($this->pendingRespawns as $task) {
             if ($now < $task['dueAt']) {
                 $remaining[] = $task;
                 continue;
             }
+            $svc = $this->services[$task['serviceKey']];
             try {
-                $newPid = $this->spawnWorker($task['index'], $this->generation);
-                $this->log("Respawned worker #{$task['index']} as PID {$newPid} (gen {$this->generation})");
+                $newPid = $this->spawnWorker($task['serviceKey'], $task['index'], $this->generation);
+                $this->log("Respawned worker {$svc->name} #{$task['index']} as PID {$newPid} (gen {$this->generation})");
+                $respawned = true;
             } catch (Throwable $e) {
-                $this->log("Respawn failed for worker #{$task['index']}: " . $e->getMessage());
+                $this->log("Respawn failed for worker {$svc->name} #{$task['index']}: " . $e->getMessage());
                 $remaining[] = [
+                    'serviceKey' => $task['serviceKey'],
                     'index' => $task['index'],
                     'dueAt' => microtime(true) + max(0.5, $this->config->restartBackoff),
                 ];
             }
         }
         $this->pendingRespawns = $remaining;
+
+        return $respawned;
     }
 
     private function enforceStopDeadlines(): void
     {
         $now = microtime(true);
-        $killAfter = $this->config->server->drainTimeout + 2.0;
 
         foreach ($this->workers as $pid => $info) {
+            $killAfter = $info['drainTimeout'] + 2.0;
             if ($info['stopping'] && $info['stopSentAt'] > 0.0 && ($now - $info['stopSentAt']) >= $killAfter) {
-                $this->log("Worker #{$info['index']} (PID {$pid}) exceeded drain deadline; sending SIGKILL");
+                $this->log("Worker {$info['service']} #{$info['index']} (PID {$pid}) exceeded drain deadline; sending SIGKILL");
                 posix_kill($pid, SIGKILL);
             }
         }
@@ -369,12 +541,80 @@ final class WorkerSupervisor
         }
     }
 
+    private function writeStatusSnapshot(): void
+    {
+        if ($this->statusFile === null) {
+            return;
+        }
+
+        $rows = array_values($this->workers);
+        usort($rows, static function (array $a, array $b): int {
+            return [$a['serviceKey'], $a['index'], $a['generation'], $a['pid']]
+                <=> [$b['serviceKey'], $b['index'], $b['generation'], $b['pid']];
+        });
+
+        $workers = [];
+        foreach ($rows as $info) {
+            $workers[] = [
+                'pid' => $info['pid'],
+                'service' => $info['service'],
+                'index' => $info['index'],
+                'generation' => $info['generation'],
+                'protocol' => $info['protocol'],
+                'listen' => $info['listen'],
+                'state' => $info['stopping'] ? 'draining' : 'running',
+            ];
+        }
+
+        $payload = [
+            'master_pid' => (int) getmypid(),
+            'started_at' => $this->startedAt,
+            'updated_at' => microtime(true),
+            'event_loop' => $this->eventLoopName,
+            'generation' => $this->generation,
+            'workers' => $workers,
+        ];
+
+        $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json)) {
+            return;
+        }
+
+        $dir = dirname($this->statusFile);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0775, true);
+        }
+
+        $tmp = $this->statusFile . '.tmp.' . getmypid();
+        set_error_handler(static fn (): bool => true);
+        try {
+            if (file_put_contents($tmp, $json, LOCK_EX) !== false) {
+                rename($tmp, $this->statusFile);
+            }
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    private function removeStatusSnapshot(): void
+    {
+        if ($this->statusFile !== null && is_file($this->statusFile)) {
+            set_error_handler(static fn (): bool => true);
+            try {
+                unlink($this->statusFile);
+            } finally {
+                restore_error_handler();
+            }
+        }
+    }
+
     private function installMasterSignals(): void
     {
         pcntl_async_signals(true);
         pcntl_signal(SIGTERM, fn () => $this->requestStop());
         pcntl_signal(SIGINT, fn () => $this->requestStop());
         pcntl_signal(SIGUSR1, fn () => $this->requestReload());
+        pcntl_signal(SIGUSR2, fn () => $this->requestStatusSnapshot());
         pcntl_signal(SIGHUP, fn () => $this->requestReload());
         pcntl_signal(SIGCHLD, static function (): void {});
     }

@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Owner888\Server\Test\Process;
 
+use Owner888\Async\AbortSignal;
+use Owner888\Async\Async;
 use Owner888\Server\Http\Request;
 use Owner888\Server\Http\ResponseWriter;
 use Owner888\Server\Process\PidFile;
+use Owner888\Server\Process\ServiceDefinition;
 use Owner888\Server\Process\SupervisorConfig;
 use Owner888\Server\Process\WorkerSupervisor;
 use Owner888\Server\ServerConfig;
@@ -325,5 +328,168 @@ final class WorkerSupervisorTest extends TestCase
             posix_kill($masterPid, SIGTERM);
             pcntl_waitpid($masterPid, $status);
         }
+    }
+
+    public function testMultiServiceOrchestrationStatusSnapshotRespawnAndReload(): void
+    {
+        $apiPort = $this->pickFreePort();
+        $wsPort = $this->pickFreePort();
+        $pidPath = $this->tempDir . '/multi.pid';
+        $statusPath = $pidPath . '.status.json';
+        $logPath = $this->tempDir . '/multi.log';
+        $heartbeatPath = $this->tempDir . '/bg.heartbeat';
+
+        $masterPid = pcntl_fork();
+        self::assertNotSame(-1, $masterPid);
+
+        if ($masterPid === 0) {
+            $services = [
+                ServiceDefinition::http(
+                    name: 'api-http',
+                    server: new ServerConfig(host: '127.0.0.1', port: $apiPort, drainTimeout: 2.0),
+                    handler: static function (Request $req, ResponseWriter $res): void {
+                        $res->json(['service' => 'api-http', 'pid' => getmypid(), 'path' => $req->path]);
+                    },
+                    count: 2,
+                    protocol: 'http',
+                ),
+                ServiceDefinition::http(
+                    name: 'ws-gateway',
+                    server: new ServerConfig(host: '127.0.0.1', port: $wsPort, drainTimeout: 2.0),
+                    handler: static function (Request $req, ResponseWriter $res): void {
+                        $res->json(['service' => 'ws-gateway', 'pid' => getmypid(), 'path' => $req->path]);
+                    },
+                    count: 1,
+                    protocol: 'ws',
+                ),
+                ServiceDefinition::worker(
+                    name: 'bg-ticker',
+                    runner: static function (int $index, AbortSignal $signal) use ($heartbeatPath): void {
+                        while (!$signal->aborted()) {
+                            file_put_contents($heartbeatPath, json_encode(['pid' => getmypid(), 'index' => $index]));
+                            Async::delay(0.03);
+                        }
+                    },
+                    count: 1,
+                    protocol: 'worker',
+                ),
+            ];
+
+            $supervisor = WorkerSupervisor::multi(
+                services: $services,
+                config: new SupervisorConfig(
+                    pidFile: $pidPath,
+                    logFile: $logPath,
+                    restartBackoff: 0.05,
+                ),
+                scriptName: 'multi_server.php',
+            );
+            $supervisor->run();
+            exit(0);
+        }
+
+        try {
+            // 1. Wait until all 4 workers across 3 services are up and status snapshot exists
+            $deadline = microtime(true) + 5.0;
+            while (microtime(true) < $deadline) {
+                if (is_file($statusPath) && is_file($heartbeatPath)) {
+                    break;
+                }
+                usleep(20_000);
+            }
+            self::assertFileExists($statusPath);
+            self::assertFileExists($heartbeatPath);
+
+            // 2. Both HTTP ports serve concurrently
+            $apiResp = $this->httpGet($apiPort, '/users');
+            self::assertSame(200, $apiResp['status']);
+            self::assertSame('api-http', json_decode($apiResp['body'], true)['service']);
+
+            $wsResp = $this->httpGet($wsPort, '/health');
+            self::assertSame(200, $wsResp['status']);
+            self::assertSame('ws-gateway', json_decode($wsResp['body'], true)['service']);
+
+            // 3. Trigger SIGUSR2 and verify live status snapshot updates
+            $beforeSnap = json_decode((string) file_get_contents($statusPath), true);
+            $beforeUpdated = (float) ($beforeSnap['updated_at'] ?? 0.0);
+            usleep(25_000);
+            posix_kill($masterPid, SIGUSR2);
+
+            $snapDeadline = microtime(true) + 3.0;
+            $snap = $beforeSnap;
+            while (microtime(true) < $snapDeadline) {
+                $candidate = json_decode((string) file_get_contents($statusPath), true);
+                if (is_array($candidate) && (float) ($candidate['updated_at'] ?? 0.0) > $beforeUpdated) {
+                    $snap = $candidate;
+                    break;
+                }
+                usleep(20_000);
+            }
+
+            self::assertSame($masterPid, $snap['master_pid']);
+            self::assertSame(1, $snap['generation']);
+            self::assertCount(4, $snap['workers']);
+            self::assertSame(
+                ['api-http', 'api-http', 'ws-gateway', 'bg-ticker'],
+                array_column($snap['workers'], 'service'),
+            );
+
+            $apiPid0 = (int) $snap['workers'][0]['pid'];
+            $wsPid = (int) $snap['workers'][2]['pid'];
+            $bgPid = (int) $snap['workers'][3]['pid'];
+
+            // 4. Crash only one api-http worker -> only that service slot respawns
+            posix_kill($apiPid0, SIGKILL);
+            $respawnDeadline = microtime(true) + 4.0;
+            while (microtime(true) < $respawnDeadline) {
+                $cur = json_decode((string) file_get_contents($statusPath), true);
+                if (
+                    is_array($cur)
+                    && count($cur['workers']) === 4
+                    && (int) $cur['workers'][0]['pid'] !== $apiPid0
+                ) {
+                    $snap = $cur;
+                    break;
+                }
+                usleep(25_000);
+            }
+
+            self::assertNotSame($apiPid0, (int) $snap['workers'][0]['pid']);
+            self::assertSame($wsPid, (int) $snap['workers'][2]['pid']);
+            self::assertSame($bgPid, (int) $snap['workers'][3]['pid']);
+
+            // 5. Rolling reload replaces all 4 workers across all 3 services with generation 2
+            posix_kill($masterPid, SIGUSR1);
+            $reloadDeadline = microtime(true) + 5.0;
+            while (microtime(true) < $reloadDeadline) {
+                $cur = json_decode((string) file_get_contents($statusPath), true);
+                if (
+                    is_array($cur)
+                    && (int) ($cur['generation'] ?? 0) === 2
+                    && count($cur['workers']) === 4
+                    && array_unique(array_column($cur['workers'], 'generation')) === [2]
+                ) {
+                    $snap = $cur;
+                    break;
+                }
+                usleep(25_000);
+            }
+
+            self::assertSame(2, $snap['generation']);
+            self::assertCount(4, $snap['workers']);
+            self::assertNotSame($wsPid, (int) $snap['workers'][2]['pid']);
+            self::assertNotSame($bgPid, (int) $snap['workers'][3]['pid']);
+
+            // Services remain healthy after reload
+            self::assertSame(200, $this->httpGet($apiPort, '/after-reload')['status']);
+            self::assertSame(200, $this->httpGet($wsPort, '/after-reload')['status']);
+        } finally {
+            posix_kill($masterPid, SIGTERM);
+            pcntl_waitpid($masterPid, $status);
+        }
+
+        // Both PID file and status snapshot are cleaned up on shutdown
+        self::assertFileDoesNotExist($pidPath);
+        self::assertFileDoesNotExist($statusPath);
     }
 }
