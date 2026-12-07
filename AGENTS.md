@@ -9,6 +9,7 @@ Follow the delivery loop:
 
 - Do not invent undocumented scope outside the active milestone.
 - **Commit per feature/task**: Make a small, clean, verified git commit as soon as each individual feature or task passes lint and tests — do not batch an entire milestone into one giant commit.
+- **Upgrade owned foundations first (no workarounds)**: When an owned underlying library (`owner888/php-async`, `owner888/php-http`, `owner888/php-server`, `omniphp/framework`) lacks a capability, add the capability cleanly at the foundation layer and release it rather than stacking polling loops, duplicate code, or temporary adapter workarounds on top. Only keep a compatibility bridge when explicitly required for zero-downtime migration, and remove it as soon as the migration completes.
 - Record every real architectural decision and solved pitfall in `docs/architecture.md`.
 - Mark a milestone complete in `ROADMAP.md` only after its acceptance gate commands actually pass, with real command outputs recorded as evidence.
 
