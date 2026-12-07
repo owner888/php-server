@@ -1,0 +1,40 @@
+{
+    "name": "owner888/php-server",
+    "description": "Fiber-native pure-PHP asynchronous HTTP/1.1 & WebSocket server powered by owner888/php-async and PHP 8.6 Io\\Poll.",
+    "type": "library",
+    "keywords": ["server", "http", "async", "fiber", "io-poll", "streaming", "sse", "websocket"],
+    "license": "MIT",
+    "homepage": "https://github.com/owner888/php-server",
+    "authors": [
+        {
+            "name": "owner888",
+            "homepage": "https://github.com/owner888"
+        }
+    ],
+    "require": {
+        "php": ">=8.4",
+        "owner888/php-async": "^1.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0 || ^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Owner888\\Server\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Owner888\\Server\\Test\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

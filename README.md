@@ -1,0 +1,89 @@
+# owner888/php-server
+
+Zero-baggage, **Fiber-native** pure-PHP asynchronous HTTP/1.1 & WebSocket server powered by [`owner888/php-async`](https://github.com/owner888/php-async) and PHP 8.6 native `Io\Poll` (`epoll` / `kqueue`).
+
+## Vision
+
+Modern PHP already has Fibers and native OS I/O polling (`Io\Poll` in PHP 8.6). Together with `owner888/php-async`, `owner888/php-http`, `owner888/php-mysql`, and `owner888/php-redis`, the entire client stack is already pure-PHP, coroutine-native, and callback-free.
+
+`owner888/php-server` completes that stack on the server side:
+
+- **Problem solved**: Traditional PHP long-running servers (e.g. Workerman's `TcpConnection`) were designed around pre-Fiber event callbacks (`onMessage` / `onClose` / `onBufferFull` / `onBufferDrain`). Streaming responses, backpressure, cancellation, and large-body proxies require brittle manual state machines.
+- **Target users**:
+  - [`omniphp/framework`](https://github.com/owner888/omniphp) as its next-generation Fiber-native runtime engine.
+  - Standalone lightweight pure-PHP services (AI streaming gateways, MCP servers, internal proxies, webhook receivers, local tools) that want a single dependency without pulling in a full-stack framework.
+- **Target platforms**: PHP 8.4+ (PHP 8.6+ recommended for native `Io\Poll` epoll/kqueue), Linux and macOS.
+
+### Core Principles
+
+1. **Fiber-native I/O**: Every connection runs in its own Fiber. `$writer->write($chunk)` suspends directly on socket writability — backpressure is built in, not bolted on.
+2. **Streaming-first**: Both incoming `RequestBody` and outgoing `ResponseWriter` support PHP `Generator` / `iterable` streaming with constant memory footprint and immediate disconnect cancellation (`AbortSignal`).
+3. **Minimal surface**: One core contract — `fn (Request $request, ResponseWriter $writer): void`.
+
+### Non-Goals
+
+- **Not a full-stack web framework**: No Router, ORM, DI container, Template Engine, or Queue (those live in `omniphp/framework`).
+- **Not a public edge proxy**: TLS termination, WAF, HTTP/2 & HTTP/3 edge termination, and DDoS mitigation belong to Nginx/Caddy in front of `php-server`.
+- **No legacy PHP (< 8.4) or callback compatibility layers**.
+
+## Quick Start
+
+```bash
+composer require owner888/php-server
+```
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Owner888\Async\Async;
+use Owner888\Server\Http\HttpServer;
+use Owner888\Server\Http\Request;
+use Owner888\Server\Http\ResponseWriter;
+use Owner888\Server\ServerConfig;
+
+Async::run(static function (): void {
+    $server = new HttpServer(
+        static function (Request $request, ResponseWriter $writer): void {
+            if ($request->path === '/stream') {
+                $writer->stream((static function (): Generator {
+                    for ($i = 1; $i <= 5; $i++) {
+                        yield "chunk-{$i}\n";
+                    }
+                })(), 200, ['Content-Type' => 'text/plain; charset=utf-8']);
+                return;
+            }
+
+            $writer->json([
+                'method' => $request->method,
+                'path'   => $request->path,
+                'query'  => $request->query,
+            ]);
+        },
+        new ServerConfig(host: '127.0.0.1', port: 9527),
+    );
+
+    $server->serve();
+});
+```
+
+## Development Workflow
+
+This repository follows the MyPHP engineering workflow:
+
+- `README.md` — Product vision, scope, non-goals, quick start
+- `AGENTS.md` — Shared coding and verification rules for humans and AI agents
+- `docs/architecture.md` — Technical architecture, decisions, trade-offs and engineering log
+- `ROADMAP.md` — Ordered milestones, concrete tasks, acceptance gates and evidence
+
+## Testing
+
+```bash
+composer validate --strict
+composer test
+```
+
+## License
+
+MIT
