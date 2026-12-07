@@ -7,6 +7,8 @@ namespace Owner888\Server\Http;
 use LogicException;
 use Owner888\Server\Connection;
 use Owner888\Server\ServerError;
+use Owner888\Server\WebSocket\Handshake;
+use Owner888\Server\WebSocket\WebSocketConnection;
 use RuntimeException;
 use Stringable;
 
@@ -43,6 +45,7 @@ final class ResponseWriter
         409 => 'Conflict',
         413 => 'Payload Too Large',
         422 => 'Unprocessable Content',
+        426 => 'Upgrade Required',
         429 => 'Too Many Requests',
         431 => 'Request Header Fields Too Large',
         500 => 'Internal Server Error',
@@ -440,6 +443,38 @@ final class ResponseWriter
                 $this->connection->close('File stream truncated');
             }
         }
+    }
+
+    /**
+     * Upgrade this HTTP/1.1 connection to RFC 6455 WebSocket and hand ownership to `WebSocketConnection`.
+     *
+     * @param array<string, string|list<string>> $extraHeaders
+     * @throws ProtocolException with 400 or 426 when the client handshake is invalid
+     */
+    public function upgrade(
+        Request $request,
+        ?string $subprotocol = null,
+        array $extraHeaders = [],
+        int $maxMessageBytes = WebSocketConnection::DEFAULT_MAX_MESSAGE_BYTES,
+    ): WebSocketConnection {
+        if ($this->headersSent || $this->finished) {
+            throw new LogicException('Cannot upgrade connection after response headers have been sent');
+        }
+
+        $clientKey = Handshake::validate($request);
+        $raw101 = Handshake::buildResponse($clientKey, $subprotocol, $extraHeaders);
+        $this->connection->write($raw101, $this->writeTimeout);
+
+        $this->headersSent = true;
+        $this->finished = true;
+        $this->keepAlive = false;
+
+        return new WebSocketConnection(
+            connection: $this->connection,
+            writeTimeout: $this->writeTimeout,
+            maxMessageBytes: $maxMessageBytes,
+            subprotocol: $subprotocol,
+        );
     }
 
     /**

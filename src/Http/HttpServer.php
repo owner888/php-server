@@ -306,6 +306,12 @@ final class HttpServer
                 if (!$writer->isFinished() && $conn->isOpen()) {
                     $writer->end();
                 }
+            } catch (ProtocolException $e) {
+                if (!$writer->headersSent() && $conn->isOpen()) {
+                    $extra = $e->statusCode === 426 ? ['Sec-WebSocket-Version' => '13'] : [];
+                    $this->sendErrorSafe($conn, $e->statusCode, $e->getMessage(), $extra);
+                }
+                return;
             } catch (AbortError) {
                 return;
             } catch (Throwable $e) {
@@ -405,14 +411,17 @@ final class HttpServer
         }
     }
 
-    private function sendErrorSafe(Connection $conn, int $status, string $message): void
+    /**
+     * @param array<string, string|list<string>> $headers
+     */
+    private function sendErrorSafe(Connection $conn, int $status, string $message, array $headers = []): void
     {
         if (!$conn->isOpen()) {
             return;
         }
         try {
             $writer = new ResponseWriter($conn, min(5.0, $this->config->writeTimeout), keepAlive: false);
-            $writer->text($message, $status);
+            $writer->text($message, $status, $headers);
         } catch (Throwable) {
             // Peer already gone
         }
