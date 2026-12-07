@@ -223,23 +223,25 @@ final class WorkerSupervisor
     private function runWorkerProcess(int $index, mixed $readySock): void
     {
         Loop::reset();
-        pcntl_async_signals(true);
 
-        // Reset inherited master handlers before setting worker handlers
+        // Reset inherited master handlers before installing worker-native Loop signal watchers
         pcntl_signal(SIGUSR1, SIG_IGN);
         pcntl_signal(SIGHUP, SIG_IGN);
 
-        $stopFlag = false;
+        $loop = Loop::get();
+        $stopRequested = false;
         $server = null;
 
-        $handleStop = static function () use (&$stopFlag, &$server): void {
-            $stopFlag = true;
+        $onStop = static function () use (&$stopRequested, &$server): void {
+            $stopRequested = true;
             if ($server instanceof HttpServer) {
                 $server->stop();
             }
         };
-        pcntl_signal(SIGTERM, $handleStop);
-        pcntl_signal(SIGINT, $handleStop);
+
+        // Install zero-polling self-pipe signal watchers BEFORE notifying Master of readiness
+        $termId = $loop->onSignal(SIGTERM, $onStop);
+        $intId = $loop->onSignal(SIGINT, $onStop);
 
         try {
             if ($this->onWorkerStart !== null) {
@@ -252,28 +254,20 @@ final class WorkerSupervisor
             fwrite($readySock, 'READY:' . getmypid() . "\n");
             fclose($readySock);
 
-            Async::run(static function () use ($server, &$stopFlag): void {
-                // Lightweight signal-stop watchdog in case a signal landed before serve() entered accept
-                $watchdog = Async::spawn(static function () use ($server, &$stopFlag): void {
-                    while (!$stopFlag) {
-                        Async::delay(0.05);
-                    }
-                    $server->stop();
-                });
-
-                try {
+            if (!$stopRequested) {
+                Async::run(static function () use ($server): void {
                     $server->serve();
-                } finally {
-                    $stopFlag = true;
-                    $watchdog->await();
-                }
-            });
+                });
+            }
         } catch (Throwable $e) {
             if (is_resource($readySock)) {
                 fwrite($readySock, 'ERROR:' . str_replace(["\r", "\n"], ' ', $e->getMessage()) . "\n");
                 fclose($readySock);
             }
             exit(1);
+        } finally {
+            $loop->cancel($termId);
+            $loop->cancel($intId);
         }
 
         exit(0);
