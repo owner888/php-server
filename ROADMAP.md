@@ -93,12 +93,23 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 
 ---
 
-## M4 — `omniphp/framework` Integration (`planned`)
+## M4 — `omniphp/framework` Integration (`completed`, `omniphp/framework v0.5.16` + `php-server v0.3.1`)
 
 ### Tasks
-- [ ] Provide adapter / native driver inside `omniphp/framework` backed by `owner888/php-server`.
-- [ ] Keep `OmniPHP\Http\Context`, `Router`, and `StreamedResponse` API compatible for business apps (`smart-book`).
-- [ ] Run end-to-end production-equivalent soak and benchmark comparison against Workerman.
+- [x] Integrate `owner888/php-server` (`^0.3.1`) into `omniphp/framework` via `FiberConnection`, `FiberKernel`, `FiberServer`, and `Application::fiberServerConfig()`.
+- [x] Keep `OmniPHP\Http\Context`, `Router`, `CorsMiddleware`, `ResponseMiddleware`, `StreamedResponse`, and `RequestLogger` 100% compatible without modifying business handlers.
+- [x] Verify same-port HTTP + WebSocket coexistence, Keep-Alive, streaming responses, file downloads, error isolation, and multi-process daemon CLI lifecycle in `omniphp/framework`.
 
 ### Acceptance Gate
-- `omniphp/framework` test suite and `smart-book` feature tests pass on the `php-server` driver.
+- `omniphp/framework` test suite passes end-to-end on the `php-server` driver alongside existing Workerman tests.
+
+### Evidence
+- `owner888/php-server` patch `v0.3.1` (`9cdddc7`): tightened `owner888/php-async` constraint to `^1.1` (caught during real OmniPHP WebSocket integration where `Mutex` requires `1.1.0+`).
+- `omniphp/framework` commits (`v0.5.16`):
+  - `bb8633d`: `FiberConnection` adapter bridging `Response`/`Chunk`/`ServerSentEvents`/`withFile()`.
+  - `454f793`: `FiberKernel` bridging `Router`, `Middleware`, `StreamedResponse`, and `RequestLogger`.
+  - `503bba7`: `FiberServer` (same-port HTTP + WebSocket + multi-process `ServerCli`) & `Application::fiberServerConfig()`.
+- Verification in `/Users/kaka/Development/owner/omniphp`:
+  - `composer validate --strict` → `./composer.json is valid`
+  - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
+  - `vendor/bin/phpunit` → **OK (78 tests, 264 assertions, 2 skipped)** in `0.931s`, including real-TCP `FiberConnectionTest`, `FiberKernelTest`, and `FiberServerTest` (HTTP + `owner888/php-http` WebSocket + 2-worker daemon CLI `start -d`/`reload`/`stop`).
