@@ -316,4 +316,74 @@ final class WebSocketServerTest extends TestCase
         self::assertSame(1006, $serverCloseCode);
         self::assertTrue($serverSignalAborted);
     }
+
+    public function testOnPingAndOnPongControlFrameCallbacks(): void
+    {
+        $seenPings = [];
+        $seenPongs = [];
+
+        $this->withServer(
+            static function (Request $req, ResponseWriter $res) use (&$seenPings, &$seenPongs): void {
+                $ws = $res->upgrade($req);
+                $ws->onPing(static function (string $payload) use (&$seenPings, $ws): ?bool {
+                    $seenPings[] = $payload;
+                    if ($payload === 'custom') {
+                        $ws->pong('custom-reply');
+                        return false; // suppress automatic pong
+                    }
+                    return null; // allow automatic pong
+                });
+                $ws->onPong(static function (string $payload) use (&$seenPongs): void {
+                    $seenPongs[] = $payload;
+                });
+
+                // Initiate a server-side ping so client can answer with pong
+                $ws->ping('srv-hb');
+
+                foreach ($ws->messages(5.0) as $frame) {
+                    $ws->sendText('ok:' . $frame->payload);
+                }
+            },
+            function (int $port): void {
+                ['conn' => $c] = $this->dialAndHandshake($port);
+                try {
+                    // 1. Read server-initiated ping and reply with pong
+                    $srvPing = FrameCodec::readFrame($c, 4096, 5.0, requireMask: false);
+                    self::assertNotNull($srvPing);
+                    self::assertSame(Opcode::Ping, $srvPing->opcode);
+                    self::assertSame('srv-hb', $srvPing->payload);
+                    $c->write(FrameCodec::encode(Frame::pong($srvPing->payload), mask: true));
+
+                    // 2. Client ping -> observer fires + automatic pong replies with exact payload
+                    $c->write(FrameCodec::encode(Frame::ping('obs'), mask: true));
+                    $pong1 = FrameCodec::readFrame($c, 4096, 5.0, requireMask: false);
+                    self::assertNotNull($pong1);
+                    self::assertSame(Opcode::Pong, $pong1->opcode);
+                    self::assertSame('obs', $pong1->payload);
+
+                    // 3. Client ping 'custom' -> callback returns false and sends custom pong (no duplicate auto-pong)
+                    $c->write(FrameCodec::encode(Frame::ping('custom'), mask: true));
+                    $pong2 = FrameCodec::readFrame($c, 4096, 5.0, requireMask: false);
+                    self::assertNotNull($pong2);
+                    self::assertSame(Opcode::Pong, $pong2->opcode);
+                    self::assertSame('custom-reply', $pong2->payload);
+
+                    // 4. Subsequent text frame confirms no extra pong frame was queued
+                    $c->write(FrameCodec::encode(Frame::text('done'), mask: true));
+                    $reply = FrameCodec::readFrame($c, 4096, 5.0, requireMask: false);
+                    self::assertNotNull($reply);
+                    self::assertSame(Opcode::Text, $reply->opcode);
+                    self::assertSame('ok:done', $reply->payload);
+
+                    $c->write(FrameCodec::encode(Frame::close(1000), mask: true));
+                    FrameCodec::readFrame($c, 4096, 5.0, requireMask: false);
+                } finally {
+                    $c->close();
+                }
+            },
+        );
+
+        self::assertSame(['obs', 'custom'], $seenPings);
+        self::assertSame(['srv-hb'], $seenPongs);
+    }
 }

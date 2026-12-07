@@ -36,6 +36,9 @@ final class WebSocketConnection
 
     private string $closeReason = '';
 
+    /** @var ?Closure(string): (bool|void) */
+    private ?Closure $onPing = null;
+
     /** @var ?Closure(string): void */
     private ?Closure $onPong = null;
 
@@ -63,6 +66,19 @@ final class WebSocketConnection
     public function closeReason(): string
     {
         return $this->closeReason;
+    }
+
+    /**
+     * Register an optional callback invoked when a Ping control frame arrives.
+     *
+     * Returning `false` suppresses the automatic RFC 6455 Pong reply so the handler can
+     * send a custom Pong or close the connection; returning `void`/`true` keeps automatic Pong.
+     *
+     * @param ?Closure(string): (bool|void) $callback
+     */
+    public function onPing(?Closure $callback): void
+    {
+        $this->onPing = $callback;
     }
 
     /**
@@ -106,7 +122,13 @@ final class WebSocketConnection
 
                 // Control frames may arrive interleaved inside fragmented messages (RFC 6455 §5.4)
                 if ($frame->opcode === Opcode::Ping) {
-                    $this->pong($frame->payload);
+                    $autoPong = true;
+                    if ($this->onPing !== null) {
+                        $autoPong = ($this->onPing)($frame->payload) !== false;
+                    }
+                    if ($autoPong && $this->isOpen()) {
+                        $this->pong($frame->payload);
+                    }
                     continue;
                 }
 
