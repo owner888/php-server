@@ -13,6 +13,7 @@ use Owner888\Server\Http\HttpServer;
 use Owner888\Server\Http\Request;
 use Owner888\Server\Http\ResponseWriter;
 use Owner888\Server\ServerError;
+use Owner888\Server\TcpServer;
 use Throwable;
 
 /**
@@ -381,7 +382,7 @@ final class WorkerSupervisor
         $onStop = static function () use (&$stopRequested, &$server, $abort): void {
             $stopRequested = true;
             $abort->abort('Worker stopping');
-            if ($server instanceof HttpServer) {
+            if ($server instanceof HttpServer || $server instanceof TcpServer) {
                 $server->stop();
             }
         };
@@ -397,6 +398,18 @@ final class WorkerSupervisor
 
             if ($svc->handler !== null) {
                 $server = new HttpServer($svc->handler, $svc->server ?? $this->config->server, $svc->onError);
+                $server->listen();
+
+                fwrite($readySock, 'READY:' . getmypid() . "\n");
+                fclose($readySock);
+
+                if (!$stopRequested) {
+                    Async::run(static function () use ($server): void {
+                        $server->serve();
+                    });
+                }
+            } elseif ($svc->tcpHandler !== null) {
+                $server = new TcpServer($svc->tcpHandler, $svc->server ?? $this->config->server, $svc->onError);
                 $server->listen();
 
                 fwrite($readySock, 'READY:' . getmypid() . "\n");

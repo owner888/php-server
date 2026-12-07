@@ -7,6 +7,7 @@ namespace Owner888\Server\Process;
 use Closure;
 use InvalidArgumentException;
 use Owner888\Async\AbortSignal;
+use Owner888\Server\Connection;
 use Owner888\Server\Http\Request;
 use Owner888\Server\Http\ResponseWriter;
 use Owner888\Server\ServerConfig;
@@ -15,9 +16,10 @@ use Throwable;
 /**
  * Immutable definition of one named service group managed by `WorkerSupervisor`.
  *
- * A service is either:
- * - An HTTP/WebSocket server (`handler` provided), bound independently per worker with `SO_REUSEPORT`; or
- * - A custom long-running worker (`runner` provided, e.g. queue consumer, scheduler, TCP/MQTT daemon).
+ * A service is one of:
+ * - An HTTP/WebSocket server (`handler` provided), bound independently per worker with `SO_REUSEPORT`;
+ * - A generic TCP protocol server (`tcpHandler` provided, e.g. MQTT broker, custom RPC), bound with `SO_REUSEPORT`; or
+ * - A custom long-running worker (`runner` provided, e.g. queue consumer, scheduler).
  */
 final readonly class ServiceDefinition
 {
@@ -27,7 +29,8 @@ final readonly class ServiceDefinition
      * @param ?Closure(Request, ResponseWriter): void $handler HTTP / WebSocket request handler
      * @param ?Closure(int, AbortSignal): void $runner Custom long-running worker loop
      * @param ?Closure(int): void $onWorkerStart Called in each worker after fork before listen/run
-     * @param ?Closure(Throwable, ?Request): void $onError
+     * @param ?Closure(Throwable, mixed): void $onError
+     * @param ?Closure(Connection, AbortSignal): void $tcpHandler Generic TCP connection handler
      */
     public function __construct(
         public string $name,
@@ -38,6 +41,7 @@ final readonly class ServiceDefinition
         public ?Closure $runner = null,
         public ?Closure $onWorkerStart = null,
         public ?Closure $onError = null,
+        public ?Closure $tcpHandler = null,
     ) {
         if ($name === '') {
             throw new InvalidArgumentException('Service name cannot be empty');
@@ -45,14 +49,15 @@ final readonly class ServiceDefinition
         if ($count < 1) {
             throw new InvalidArgumentException("Service '{$name}' worker count must be >= 1, got {$count}");
         }
-        if ($handler === null && $runner === null) {
-            throw new InvalidArgumentException("Service '{$name}' requires either a handler or a runner");
+        $modes = ($handler !== null ? 1 : 0) + ($tcpHandler !== null ? 1 : 0) + ($runner !== null ? 1 : 0);
+        if ($modes === 0) {
+            throw new InvalidArgumentException("Service '{$name}' requires either a handler, tcpHandler, or runner");
         }
-        if ($handler !== null && $runner !== null) {
-            throw new InvalidArgumentException("Service '{$name}' cannot set both handler and runner");
+        if ($modes > 1) {
+            throw new InvalidArgumentException("Service '{$name}' cannot set more than one of handler, tcpHandler, or runner");
         }
 
-        if ($handler !== null) {
+        if ($handler !== null || $tcpHandler !== null) {
             $base = $server ?? new ServerConfig();
             // Always enable SO_REUSEPORT so both multi-worker scaling and zero-downtime reloads work cleanly
             $this->server = !$base->reusePort
@@ -100,6 +105,33 @@ final readonly class ServiceDefinition
             handler: $handler,
             onWorkerStart: $onWorkerStart,
             onError: $onError,
+        );
+    }
+
+    /**
+     * Create a generic TCP protocol service definition (e.g. MQTT broker, Redis-like RPC, raw stream proxy).
+     *
+     * @param Closure(Connection, AbortSignal): void $handler
+     * @param ?Closure(int): void $onWorkerStart
+     * @param ?Closure(Throwable, Connection): void $onError
+     */
+    public static function tcp(
+        string $name,
+        ServerConfig $server,
+        Closure $handler,
+        int $count = 1,
+        string $protocol = 'tcp',
+        ?Closure $onWorkerStart = null,
+        ?Closure $onError = null,
+    ): self {
+        return new self(
+            name: $name,
+            count: $count,
+            server: $server,
+            protocol: $protocol,
+            onWorkerStart: $onWorkerStart,
+            onError: $onError,
+            tcpHandler: $handler,
         );
     }
 
