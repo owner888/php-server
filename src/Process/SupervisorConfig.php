@@ -37,9 +37,9 @@ final readonly class SupervisorConfig
             throw new InvalidArgumentException("restartBackoff cannot be negative, got {$restartBackoff}");
         }
 
-        // Multi-worker mode requires SO_REUSEPORT so workers bind independently after fork
-        // without sharing an inherited listener fd across kqueue/epoll instances.
-        $this->server = $workers > 1 && !$server->reusePort
+        // Always enable SO_REUSEPORT under WorkerSupervisor so both multi-worker
+        // and single-worker zero-downtime rolling reloads can overlap old and new generations.
+        $this->server = !$server->reusePort
             ? new ServerConfig(
                 host: $server->host,
                 port: $server->port,
