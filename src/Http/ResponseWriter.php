@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Owner888\Server\Http;
 
 use LogicException;
+use Owner888\Async\AbortSignal;
 use Owner888\Server\Connection;
 use Owner888\Server\ServerError;
 use Owner888\Server\WebSocket\Handshake;
 use Owner888\Server\WebSocket\WebSocketConnection;
 use RuntimeException;
 use Stringable;
+use Throwable;
 
 /**
  * Fiber-native HTTP/1.1 response writer with built-in backpressure.
@@ -178,6 +180,16 @@ final class ResponseWriter
         return $this->finished;
     }
 
+    public function isOpen(): bool
+    {
+        return !$this->finished && $this->connection->isOpen();
+    }
+
+    public function signal(): AbortSignal
+    {
+        return $this->connection->signal;
+    }
+
     public function shouldKeepAlive(): bool
     {
         return $this->keepAlive && !$this->sseMode && $this->connection->isOpen();
@@ -333,19 +345,17 @@ final class ResponseWriter
     }
 
     /**
-     * Stream Server-Sent Events (`text/event-stream`).
+     * Begin an imperative push-style Server-Sent Events (`text/event-stream`) response.
      *
-     * Each yielded item can be:
-     * - `array{event?: string, data?: string, id?: string|int, retry?: int, comment?: string}`
-     * - `string` (sent as `data: ...`)
+     * Use together with `sendSseEvent()` and `closeSse()` when events are pushed by
+     * asynchronous upstream callbacks or background Fibers.
      *
-     * @param iterable<mixed> $events
      * @param array<string, string|list<string>> $headers
      */
-    public function sse(iterable $events, array $headers = [], int $status = 200): void
+    public function beginSse(array $headers = [], int $status = 200): void
     {
-        if ($this->finished) {
-            throw new LogicException('Response has already finished');
+        if ($this->finished || $this->headersSent) {
+            throw new LogicException('Cannot begin SSE after response headers have been sent or finished');
         }
         $this->sseMode = true;
         $this->keepAlive = false;
@@ -361,21 +371,70 @@ final class ResponseWriter
         $this->header('Connection', 'close');
 
         $this->flushHeaders(chunked: false);
+    }
+
+    /**
+     * Push one formatted SSE event on an active `beginSse()` stream.
+     *
+     * @param mixed $event `array{event?: string, data?: string, id?: string|int, retry?: int, comment?: string}` or string
+     * @return bool `false` if the peer has disconnected or the stream is closed
+     */
+    public function sendSseEvent(mixed $event): bool
+    {
+        if (!$this->sseMode) {
+            throw new LogicException('Call beginSse() before sendSseEvent()');
+        }
+        if ($this->finished || !$this->connection->isOpen() || $this->connection->signal->aborted()) {
+            return false;
+        }
+        $frame = self::formatSseEvent($event);
+        if ($frame === '') {
+            return true;
+        }
+        try {
+            $this->connection->write($frame, $this->writeTimeout);
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Finish an active SSE stream by closing the connection cleanly (EOF).
+     */
+    public function closeSse(): void
+    {
+        if ($this->finished) {
+            return;
+        }
+        $this->finished = true;
+        $this->keepAlive = false;
+        $this->connection->close('SSE completed');
+    }
+
+    /**
+     * Stream Server-Sent Events (`text/event-stream`).
+     *
+     * Each yielded item can be:
+     * - `array{event?: string, data?: string, id?: string|int, retry?: int, comment?: string}`
+     * - `string` (sent as `data: ...`)
+     *
+     * @param iterable<mixed> $events
+     * @param array<string, string|list<string>> $headers
+     */
+    public function sse(iterable $events, array $headers = [], int $status = 200): void
+    {
+        $this->beginSse($headers, $status);
 
         try {
             foreach ($events as $event) {
-                if (!$this->connection->isOpen() || $this->connection->signal->aborted()) {
+                if (!$this->sendSseEvent($event)) {
                     break;
-                }
-                $frame = self::formatSseEvent($event);
-                if ($frame !== '') {
-                    $this->connection->write($frame, $this->writeTimeout);
                 }
             }
         } finally {
             unset($events);
-            $this->finished = true;
-            $this->connection->close('SSE completed');
+            $this->closeSse();
         }
     }
 
@@ -488,6 +547,11 @@ final class ResponseWriter
 
         if (!$this->headersSent) {
             $this->send('');
+            return;
+        }
+
+        if ($this->sseMode) {
+            $this->closeSse();
             return;
         }
 

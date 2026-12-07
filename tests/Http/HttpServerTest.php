@@ -648,4 +648,41 @@ final class HttpServerTest extends TestCase
             $cfg,
         );
     }
+
+    public function testImperativePushSseBeginSendClose(): void
+    {
+        $this->withServer(
+            static function (Request $req, ResponseWriter $res): void {
+                $res->beginSse(['Access-Control-Allow-Origin' => '*']);
+                self::assertTrue($res->isOpen());
+                self::assertFalse($res->signal()->aborted());
+
+                self::assertTrue($res->sendSseEvent(['event' => 'tip', 'data' => 'connecting']));
+                self::assertTrue($res->sendSseEvent(['data' => '{"delta":"hello"}']));
+                self::assertTrue($res->sendSseEvent(['comment' => 'keepalive']));
+                $res->closeSse();
+
+                self::assertFalse($res->isOpen());
+                self::assertFalse($res->sendSseEvent(['data' => 'after-close']));
+            },
+            function (int $port): void {
+                $s = Socket::connect('127.0.0.1', $port);
+                try {
+                    $s->write("GET /push-sse HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+                    $r = $this->readResponse($s);
+                    self::assertSame(200, $r['status']);
+                    self::assertSame(['text/event-stream'], $r['headers']['content-type']);
+                    self::assertSame(['no'], $r['headers']['x-accel-buffering']);
+                    self::assertSame(['*'], $r['headers']['access-control-allow-origin']);
+                    self::assertSame(['close'], $r['headers']['connection']);
+                    self::assertSame(
+                        "event: tip\ndata: connecting\n\ndata: {\"delta\":\"hello\"}\n\n: keepalive\n\n",
+                        $r['body'],
+                    );
+                } finally {
+                    $s->close();
+                }
+            },
+        );
+    }
 }
