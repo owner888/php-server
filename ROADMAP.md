@@ -47,16 +47,24 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 
 ---
 
-## M2 — WebSocket (RFC 6455) Server (`planned`)
+## M2 — WebSocket (RFC 6455) Server (`completed`, released as `v0.2.0`)
 
 ### Tasks
-- [ ] HTTP `Upgrade: websocket` handshake (`Sec-WebSocket-Accept`).
-- [ ] RFC 6455 frame codec: text/binary frames, fragmented messages, client unmasking, Ping/Pong/Close control frames.
-- [ ] Fiber-native `WebSocketConnection` (`receive(): ?Frame`, `send()`, `ping()`, `close()`) with backpressure and disconnect `AbortSignal`.
-- [ ] Real loopback interoperability tests with `owner888/php-http`'s WebSocket client.
+- [x] HTTP `Upgrade: websocket` handshake (`Handshake`: RFC 6455 §4.2 validation, `Sec-WebSocket-Accept`, subprotocol negotiation, `426 Upgrade Required` on unsupported versions).
+- [x] RFC 6455 frame codec (`Opcode`, `Frame`, `WebSocketError`, `FrameCodec`): text/binary frames, 7/16/64-bit lengths, whole-string XOR unmasking, RSV/control-frame/size validation (`1002` / `1009`).
+- [x] Fiber-native `WebSocketConnection` + `ResponseWriter::upgrade()`: fragmented message reassembly, interleaved Ping → automatic Pong, UTF-8 text validation (`1007`), `Mutex`-serialized full-duplex writes with kernel backpressure, `messages()` Generator, graceful Close handshake, and disconnect `AbortSignal` (`1006`).
+- [x] Real loopback interoperability tests with `owner888/php-http`'s WebSocket client (`PhpHttpInteropTest`).
 
 ### Acceptance Gate
-- Interop test suite against `owner888/php-http` WebSocket client passes including fragmentation, Ping/Pong, and graceful close.
+- Interop test suite against `owner888/php-http` WebSocket client passes including fragmentation, Ping/Pong, large >64 KB UTF-8 frames, and graceful close.
+
+### Evidence
+- Environment: macOS (Darwin 27.0.0), PHP 8.6.0 NTS, `owner888/php-async v1.1.0`, `owner888/php-http v1.1.0` (dev).
+- Commits: `b2bad3c` (FrameCodec), `31a4ea5` (Handshake), `bc187d8` (WebSocketConnection + upgrade), `2e87df2` (php-http interop tests).
+- Verification commands:
+  - `composer validate --strict` → `./composer.json is valid`
+  - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
+  - `vendor/bin/phpunit --testdox` → **OK (30 tests, 264 assertions)** in `0.251s` (peak 18.00 MB).
 
 ---
 

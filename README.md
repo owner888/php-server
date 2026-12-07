@@ -46,6 +46,14 @@ use Owner888\Server\ServerConfig;
 Async::run(static function (): void {
     $server = new HttpServer(
         static function (Request $request, ResponseWriter $writer): void {
+            if ($request->path === '/ws') {
+                $ws = $writer->upgrade($request);
+                foreach ($ws->messages() as $frame) {
+                    $ws->sendText('echo: ' . $frame->payload);
+                }
+                return;
+            }
+
             if ($request->path === '/stream') {
                 $writer->stream((static function (): Generator {
                     for ($i = 1; $i <= 5; $i++) {
