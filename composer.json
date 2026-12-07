@@ -13,7 +13,7 @@
     ],
     "require": {
         "php": ">=8.4",
-        "owner888/php-async": "^1.0"
+        "owner888/php-async": "^1.1"
     },
     "require-dev": {
         "owner888/php-http": "^1.1",
