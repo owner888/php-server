@@ -113,3 +113,28 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
   - `composer validate --strict` → `./composer.json is valid`
   - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
   - `vendor/bin/phpunit` → **OK (78 tests, 264 assertions, 2 skipped)** in `0.931s`, including real-TCP `FiberConnectionTest`, `FiberKernelTest`, and `FiberServerTest` (HTTP + `owner888/php-http` WebSocket + 2-worker daemon CLI `start -d`/`reload`/`stop`).
+- Native refactor (`omniphp/framework v0.5.18` + `owner888/php-server v0.4.0` + `owner888/php-async v1.2.0`):
+  - Eliminated 50 ms worker signal polling via upstream native self-pipe `Loop::onSignal()`.
+  - Eliminated temporary `FiberConnection` & `toWorkermanRequest()` adapters in `omniphp/framework`; `Context`, `Router`, `StaticServer`, `RequestLogger`, `StreamedResponse`, and `CorsMiddleware` now operate natively on `Owner888\Server\Http\Request` & `ResponseWriter` (**77 tests, 265 assertions**).
+
+---
+
+## M5 — Multi-Service Supervisor & Workerman-Grade Process UI (`completed`, released as `v0.5.0`)
+
+### Tasks
+- [x] `ServiceDefinition`: immutable per-service specification (`ServiceDefinition::http()` for HTTP/WS with automatic `SO_REUSEPORT`, `ServiceDefinition::worker()` for custom long-running background/protocol workers with `AbortSignal`).
+- [x] `ProcessDisplay`: Workerman-style startup summary banner (`PHP-SERVER` / `WORKERS`), live `status` table (`GLOBAL STATUS` / `PROCESS STATUS`), active event-loop detection (`io-poll/kqueue`, `io-poll/epoll`, `stream-select`), and warning-free `cli_set_process_title()`.
+- [x] `WorkerSupervisor::multi()`: single Master supervising multiple named HTTP/WS and custom worker services, per-service targeted crash respawn, full-topology zero-downtime rolling `reload` (`SIGUSR1`/`SIGHUP`), OS process titles (`ps aux`), and atomic `.status.json` snapshots refreshed on lifecycle events and `SIGUSR2`.
+- [x] `ServerCli::runMulti()`: multi-service CLI (`start [-d]`, `stop`, `reload`, `restart [-d]`, `status`) rendering the startup banner on `start` / `restart` and querying Master via `SIGUSR2` to display the live worker status table.
+
+### Acceptance Gate
+- Multi-service supervisor test passes with concurrent HTTP ports + custom `AbortSignal` background worker, isolated single-service crash respawn, `SIGUSR2` status refresh, and cross-service `SIGUSR1` rolling reload.
+- Multi-service CLI test passes (`start -d` banner → `status` table → live HTTP/WS responses → `reload` generation bump → `stop` cleanup of `.pid` and `.status.json`).
+
+### Evidence
+- Environment: macOS (Darwin 27.0.0), PHP 8.6.0 NTS (`Io\Poll\Context` / kqueue, `pcntl`, `posix`).
+- Commits: `c00d3a9` (`ServiceDefinition` + `ProcessDisplay`), `e08f9bb` (`WorkerSupervisor::multi()` + process titles + `SIGUSR2` snapshots), `02bab47` (`ServerCli::runMulti()` + banner & live status table).
+- Verification commands:
+  - `composer validate --strict` → `./composer.json is valid`
+  - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
+  - `vendor/bin/phpunit --testdox` → **OK (43 tests, 531 assertions)** in `1.847s` (peak 18.00 MB).

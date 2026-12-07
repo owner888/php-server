@@ -109,10 +109,64 @@ exit(ServerCli::run(
 ```
 
 ```bash
-php server.php start -d   # Start in daemon mode
-php server.php status     # Check master PID and worker count
-php server.php reload     # Zero-downtime rolling reload (SIGUSR1)
+php server.php start -d   # Start in daemon mode (prints Workerman-style service banner)
+php server.php status     # Send SIGUSR2 to Master and print live GLOBAL/PROCESS STATUS table
+php server.php reload     # Zero-downtime rolling reload across all services (SIGUSR1)
 php server.php stop       # Graceful shutdown (SIGTERM)
+```
+
+### Multi-Service Orchestration (`ServerCli::runMulti`)
+
+Host multiple HTTP/WebSocket ports and custom background workers under one Master process:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Owner888\Async\AbortSignal;
+use Owner888\Async\Async;
+use Owner888\Server\Http\Request;
+use Owner888\Server\Http\ResponseWriter;
+use Owner888\Server\Process\ServerCli;
+use Owner888\Server\Process\ServiceDefinition;
+use Owner888\Server\Process\SupervisorConfig;
+use Owner888\Server\ServerConfig;
+
+$services = [
+    ServiceDefinition::http(
+        name: 'AI-HTTP-Server',
+        server: new ServerConfig(host: '0.0.0.0', port: 9527),
+        handler: static fn (Request $req, ResponseWriter $res) => $res->json(['service' => 'api']),
+        count: 4,
+    ),
+    ServiceDefinition::http(
+        name: 'IM-Chat-WS',
+        server: new ServerConfig(host: '0.0.0.0', port: 9528),
+        handler: static function (Request $req, ResponseWriter $res): void {
+            $ws = $res->upgrade($req);
+            foreach ($ws->messages() as $frame) {
+                $ws->sendText($frame->payload);
+            }
+        },
+        count: 2,
+        protocol: 'ws',
+    ),
+    ServiceDefinition::worker(
+        name: 'Queue-Worker',
+        runner: static function (int $workerIndex, AbortSignal $signal): void {
+            while (!$signal->aborted()) {
+                Async::delay(1.0);
+            }
+        },
+        count: 1,
+    ),
+];
+
+exit(ServerCli::runMulti($argv, $services, new SupervisorConfig(
+    pidFile: __DIR__ . '/runtime/php-server.pid',
+    logFile: __DIR__ . '/runtime/php-server.log',
+)));
 ```
 
 ## Development Workflow
