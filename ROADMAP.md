@@ -68,15 +68,28 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 
 ---
 
-## M3 — Multi-Process Master/Worker & Production CLI (`planned`)
+## M3 — Multi-Process Master/Worker & Production CLI (`completed`, released as `v0.3.0`)
 
 ### Tasks
-- [ ] `WorkerSupervisor`: `pcntl_fork` N workers with `SO_REUSEPORT`, crash auto-respawn, zombie reaping.
-- [ ] Signal handling (`SIGINT`/`SIGTERM` graceful drain, `SIGUSR1`/`SIGHUP` zero-downtime rolling `reload` draining active streams/WebSockets).
-- [ ] Daemon & CLI helpers (`start [-d]`, `stop`, `reload`, `status`, PID file management).
+- [x] `SupervisorConfig` & `PidFile`: immutable supervisor config (always enables `SO_REUSEPORT` for rolling reloads), atomic PID file acquire/release with live-process guard.
+- [x] `WorkerSupervisor`: `pcntl_fork` N workers with `SO_REUSEPORT` (master never opens listening socket or `Io\Poll` before fork), Unix socketpair readiness handshake, crash auto-respawn with backoff, and immediate zombie reaping.
+- [x] Signal handling: `SIGINT`/`SIGTERM` graceful drain, `SIGUSR1`/`SIGHUP` zero-downtime rolling `reload` (spawns new generation to readiness first, then drains old generation with `drainTimeout` deadline fallback to `SIGKILL`).
+- [x] `ServerCli`: production CLI runner supporting `start [-d]`, `stop`, `reload`, `restart [-d]`, and `status`.
 
 ### Acceptance Gate
 - Multi-worker stress test with rolling `reload` drops zero in-flight requests.
+
+### Evidence
+- Environment: macOS (Darwin 27.0.0), PHP 8.6.0 NTS (`pcntl`, `posix`).
+- Commits: `d17777e` (SupervisorConfig + PidFile), `f4d3a90` (WorkerSupervisor), `e789b14` (zero-downtime rolling reload), `03e68f2` (ServerCli).
+- Verification commands:
+  - `composer validate --strict` → `./composer.json is valid`
+  - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
+  - `vendor/bin/phpunit --testdox` → **OK (38 tests, 436 assertions)** in `1.369s` (peak 18.00 MB), including:
+    - Multi-worker `SIGKILL` crash auto-respawn and zombie reaping.
+    - Rolling `SIGUSR1` reload with concurrent 40/40 continuous requests (0 dropped) and in-flight streaming response drained cleanly.
+    - Single-worker `SIGHUP` zero-downtime reload via `SO_REUSEPORT`.
+    - Full CLI daemon lifecycle (`start -d` → `status` → duplicate-start rejection → real HTTP request → `reload` → `stop` → `status`).
 
 ---
 

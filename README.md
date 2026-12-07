@@ -76,6 +76,45 @@ Async::run(static function (): void {
 });
 ```
 
+### Multi-Process Production CLI (`start [-d]` / `stop` / `reload` / `status`)
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Owner888\Server\Http\Request;
+use Owner888\Server\Http\ResponseWriter;
+use Owner888\Server\Process\ServerCli;
+use Owner888\Server\Process\SupervisorConfig;
+use Owner888\Server\ServerConfig;
+
+$config = new SupervisorConfig(
+    server: new ServerConfig(host: '0.0.0.0', port: 9527, drainTimeout: 10.0),
+    workers: 4,
+    pidFile: __DIR__ . '/runtime/php-server.pid',
+    logFile: __DIR__ . '/runtime/php-server.log',
+);
+
+exit(ServerCli::run(
+    $argv,
+    static function (Request $req, ResponseWriter $res): void {
+        $res->json(['pid' => getmypid(), 'path' => $req->path]);
+    },
+    $config,
+    onWorkerStart: static function (int $workerIndex): void {
+        // Initialize per-worker DB / Redis pools here (never in Master before fork)
+    },
+));
+```
+
+```bash
+php server.php start -d   # Start in daemon mode
+php server.php status     # Check master PID and worker count
+php server.php reload     # Zero-downtime rolling reload (SIGUSR1)
+php server.php stop       # Graceful shutdown (SIGTERM)
+```
+
 ## Development Workflow
 
 This repository follows the MyPHP engineering workflow:
