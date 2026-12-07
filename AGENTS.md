@@ -8,6 +8,7 @@ Follow the delivery loop:
 `Vision (README.md)` → `Architecture (docs/architecture.md)` → `Roadmap (ROADMAP.md)` → `Current Milestone` → `Implementation` → `Verification` → `Documentation` → `Release`.
 
 - Do not invent undocumented scope outside the active milestone.
+- **Commit per feature/task**: Make a small, clean, verified git commit as soon as each individual feature or task passes lint and tests — do not batch an entire milestone into one giant commit.
 - Record every real architectural decision and solved pitfall in `docs/architecture.md`.
 - Mark a milestone complete in `ROADMAP.md` only after its acceptance gate commands actually pass, with real command outputs recorded as evidence.
 
