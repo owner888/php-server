@@ -5,18 +5,20 @@ declare(strict_types=1);
 namespace Owner888\Server\Process;
 
 use Closure;
+use InvalidArgumentException;
 use Owner888\Server\Http\Request;
 use Owner888\Server\Http\ResponseWriter;
 use Owner888\Server\ServerError;
 use Throwable;
 
 /**
- * Production CLI runner supporting `start [-d]`, `stop`, `reload`, `restart [-d]`, and `status`.
+ * Production CLI runner supporting `start [-d]`, `stop`, `reload`, `restart [-d]`, and `status`,
+ * with Workerman-grade startup banners and live `SIGUSR2` process status tables.
  */
 final class ServerCli
 {
     /**
-     * Execute a CLI command and return a POSIX exit code (0 = success, non-zero = error).
+     * Execute a CLI command for a single HTTP/WebSocket service and return a POSIX exit code.
      *
      * @param list<string> $argv
      * @param Closure(Request, ResponseWriter): void $handler
@@ -31,7 +33,45 @@ final class ServerCli
         ?Closure $onWorkerStart = null,
         ?Closure $onError = null,
         ?Closure $onOutput = null,
+        string $serviceName = 'http',
     ): int {
+        $service = ServiceDefinition::http(
+            name: $serviceName,
+            server: $config->server,
+            handler: $handler,
+            count: $config->workers,
+            protocol: 'http',
+            onWorkerStart: $onWorkerStart,
+            onError: $onError,
+        );
+
+        return self::runMulti($argv, [$service], $config, $onOutput);
+    }
+
+    /**
+     * Execute a CLI command for one or more named service groups managed by a single Master process.
+     *
+     * @param list<string> $argv
+     * @param list<ServiceDefinition> $services
+     * @param ?Closure(string): void $onOutput Custom output sink (defaults to STDOUT)
+     */
+    public static function runMulti(
+        array $argv,
+        array $services,
+        SupervisorConfig $config = new SupervisorConfig(),
+        ?Closure $onOutput = null,
+    ): int {
+        if ($services === []) {
+            throw new InvalidArgumentException('ServerCli::runMulti() requires at least one ServiceDefinition');
+        }
+        $normalizedServices = [];
+        foreach ($services as $svc) {
+            if (!$svc instanceof ServiceDefinition) {
+                throw new InvalidArgumentException('Every service must be an instance of ServiceDefinition');
+            }
+            $normalizedServices[] = $svc;
+        }
+
         $script = $argv[0] ?? 'server.php';
         $command = strtolower((string) ($argv[1] ?? 'help'));
         $flags = array_slice($argv, 2);
@@ -41,7 +81,8 @@ final class ServerCli
             fwrite(STDOUT, $line . "\n");
         };
 
-        $pidPath = $config->pidFile ?? (sys_get_temp_dir() . '/php-server-' . $config->server->port . '.pid');
+        $defaultPort = $normalizedServices[0]->server?->port ?? $config->server->port;
+        $pidPath = $config->pidFile ?? (sys_get_temp_dir() . '/php-server-' . $defaultPort . '.pid');
         $effectiveConfig = new SupervisorConfig(
             server: $config->server,
             workers: $config->workers,
@@ -53,30 +94,29 @@ final class ServerCli
             restartBackoff: $config->restartBackoff,
         );
         $pidFile = new PidFile($pidPath);
+        $statusPath = $pidPath . '.status.json';
 
         return match ($command) {
-            'start' => self::handleStart($handler, $effectiveConfig, $pidFile, $onWorkerStart, $onError, $write),
+            'start' => self::handleStart($script, $normalizedServices, $effectiveConfig, $pidFile, $statusPath, $write),
             'stop' => self::handleStop($pidFile, $effectiveConfig->stopTimeout, $write),
             'reload' => self::handleReload($pidFile, $write),
-            'restart' => self::handleRestart($handler, $effectiveConfig, $pidFile, $onWorkerStart, $onError, $write),
-            'status' => self::handleStatus($pidFile, $effectiveConfig, $write),
+            'restart' => self::handleRestart($script, $normalizedServices, $effectiveConfig, $pidFile, $statusPath, $write),
+            'status' => self::handleStatus($pidFile, $statusPath, $normalizedServices, $write),
             'help', '-h', '--help' => self::printUsage($script, $write, 0),
             default => self::printUsage($script, $write, 1, "Unknown command: {$command}"),
         };
     }
 
     /**
-     * @param Closure(Request, ResponseWriter): void $handler
-     * @param ?Closure(int): void $onWorkerStart
-     * @param ?Closure(Throwable, ?Request): void $onError
+     * @param list<ServiceDefinition> $services
      * @param Closure(string): void $write
      */
     private static function handleStart(
-        Closure $handler,
+        string $script,
+        array $services,
         SupervisorConfig $config,
         PidFile $pidFile,
-        ?Closure $onWorkerStart,
-        ?Closure $onError,
+        string $statusPath,
         Closure $write,
     ): int {
         $running = $pidFile->runningPid();
@@ -86,7 +126,7 @@ final class ServerCli
         }
 
         if ($config->daemonize) {
-            // Fork a launcher so the invoking CLI process can wait for readiness and return exit code 0
+            // Fork a launcher so the invoking CLI process can wait for full worker readiness and return exit code 0
             if (!function_exists('pcntl_fork')) {
                 throw new ServerError('Daemon mode requires the pcntl extension');
             }
@@ -95,7 +135,7 @@ final class ServerCli
                 throw new ServerError('Failed to fork daemon launcher');
             }
             if ($child === 0) {
-                $supervisor = new WorkerSupervisor($handler, $config, $onWorkerStart, $onError);
+                $supervisor = WorkerSupervisor::multi($services, $config, scriptName: $script);
                 $supervisor->run();
                 exit(0);
             }
@@ -104,8 +144,8 @@ final class ServerCli
             $deadline = microtime(true) + $config->readyTimeout;
             while (microtime(true) < $deadline) {
                 $masterPid = $pidFile->runningPid();
-                if ($masterPid !== null) {
-                    $write("Server started in daemon mode (PID {$masterPid}) on {$config->server->bindUri()} with {$config->workers} worker(s).");
+                if ($masterPid !== null && is_file($statusPath)) {
+                    $write(ProcessDisplay::formatStartupBanner($script, true, $services));
                     return 0;
                 }
                 usleep(20_000);
@@ -115,8 +155,8 @@ final class ServerCli
             return 1;
         }
 
-        $write("Starting server on {$config->server->bindUri()} with {$config->workers} worker(s)...");
-        $supervisor = new WorkerSupervisor($handler, $config, $onWorkerStart, $onError);
+        $write(ProcessDisplay::formatStartupBanner($script, false, $services));
+        $supervisor = WorkerSupervisor::multi($services, $config, scriptName: $script);
         $supervisor->run();
         return 0;
     }
@@ -167,17 +207,15 @@ final class ServerCli
     }
 
     /**
-     * @param Closure(Request, ResponseWriter): void $handler
-     * @param ?Closure(int): void $onWorkerStart
-     * @param ?Closure(Throwable, ?Request): void $onError
+     * @param list<ServiceDefinition> $services
      * @param Closure(string): void $write
      */
     private static function handleRestart(
-        Closure $handler,
+        string $script,
+        array $services,
         SupervisorConfig $config,
         PidFile $pidFile,
-        ?Closure $onWorkerStart,
-        ?Closure $onError,
+        string $statusPath,
         Closure $write,
     ): int {
         if ($pidFile->runningPid() !== null) {
@@ -187,20 +225,101 @@ final class ServerCli
             }
         }
 
-        return self::handleStart($handler, $config, $pidFile, $onWorkerStart, $onError, $write);
+        return self::handleStart($script, $services, $config, $pidFile, $statusPath, $write);
     }
 
-    /** @param Closure(string): void $write */
-    private static function handleStatus(PidFile $pidFile, SupervisorConfig $config, Closure $write): int
-    {
+    /**
+     * @param list<ServiceDefinition> $services
+     * @param Closure(string): void $write
+     */
+    private static function handleStatus(
+        PidFile $pidFile,
+        string $statusPath,
+        array $services,
+        Closure $write,
+    ): int {
         $pid = $pidFile->runningPid();
         if ($pid === null) {
             $write('Server is not running.');
             return 1;
         }
 
-        $write("Server is running (PID {$pid}) on {$config->server->bindUri()} ({$config->workers} worker(s)).");
+        $beforeUpdated = self::readSnapshotTimestamp($statusPath);
+
+        if (function_exists('posix_kill')) {
+            posix_kill($pid, SIGUSR2);
+            $deadline = microtime(true) + 0.5;
+            while (microtime(true) < $deadline) {
+                $currentUpdated = self::readSnapshotTimestamp($statusPath);
+                if ($currentUpdated !== null && ($beforeUpdated === null || $currentUpdated > $beforeUpdated)) {
+                    break;
+                }
+                usleep(15_000);
+            }
+        }
+
+        $snapshot = self::readStatusSnapshot($statusPath);
+        if ($snapshot !== null) {
+            $write(ProcessDisplay::formatStatusTable($snapshot));
+            return 0;
+        }
+
+        $totalWorkers = 0;
+        foreach ($services as $svc) {
+            $totalWorkers += $svc->count;
+        }
+        $write("Server is running (PID {$pid}) with {$totalWorkers} configured worker(s) across " . count($services) . ' service(s).');
         return 0;
+    }
+
+    private static function readSnapshotTimestamp(string $statusPath): ?float
+    {
+        $snapshot = self::readStatusSnapshot($statusPath);
+        if ($snapshot === null || !isset($snapshot['updated_at'])) {
+            return null;
+        }
+
+        return (float) $snapshot['updated_at'];
+    }
+
+    /**
+     * @return ?array{
+     *   master_pid: int,
+     *   started_at: int,
+     *   updated_at?: float,
+     *   event_loop: string,
+     *   generation: int,
+     *   workers: list<array{pid: int, service: string, index: int, generation: int, protocol: string, listen: string, state: string}>
+     * }
+     */
+    private static function readStatusSnapshot(string $statusPath): ?array
+    {
+        if (!is_file($statusPath)) {
+            return null;
+        }
+
+        set_error_handler(static fn (): bool => true);
+        try {
+            $raw = file_get_contents($statusPath);
+        } finally {
+            restore_error_handler();
+        }
+
+        if (!is_string($raw) || $raw === '') {
+            return null;
+        }
+
+        $data = json_decode($raw, true);
+        if (
+            !is_array($data)
+            || !isset($data['master_pid'], $data['started_at'], $data['event_loop'], $data['generation'], $data['workers'])
+            || !is_array($data['workers'])
+        ) {
+            return null;
+        }
+
+        /** @var array{master_pid: int, started_at: int, updated_at?: float, event_loop: string, generation: int, workers: list<array{pid: int, service: string, index: int, generation: int, protocol: string, listen: string, state: string}>} $data */
+        return $data;
     }
 
     /** @param Closure(string): void $write */

@@ -105,24 +105,23 @@ PHP;
         };
 
         try {
-            // 1. start -d
+            // 1. start -d prints Workerman-style startup banner once workers are ready
             [$code, $out] = $exec('php ' . escapeshellarg($script) . ' start -d');
             self::assertSame(0, $code, "start -d failed: {$out}");
-            self::assertStringContainsString('started in daemon mode', $out);
+            self::assertStringContainsString('start in DAEMON mode', $out);
+            self::assertStringContainsString('PHP-SERVER', $out);
+            self::assertStringContainsString('WORKERS', $out);
+            self::assertStringContainsString("http://127.0.0.1:{$port}", $out);
+            self::assertStringContainsString('[OK]', $out);
+            self::assertStringContainsString('Start success.', $out);
 
-            // Wait briefly for workers log readiness
-            $deadline = microtime(true) + 4.0;
-            while (microtime(true) < $deadline) {
-                if (is_file($logPath) && str_contains((string) file_get_contents($logPath), 'started 2 worker(s)')) {
-                    break;
-                }
-                usleep(20_000);
-            }
-
-            // 2. status
+            // 2. status triggers SIGUSR2 and prints live GLOBAL STATUS / PROCESS STATUS table
             [$code, $out] = $exec('php ' . escapeshellarg($script) . ' status');
             self::assertSame(0, $code);
-            self::assertStringContainsString('Server is running', $out);
+            self::assertStringContainsString('GLOBAL STATUS', $out);
+            self::assertStringContainsString('PROCESS STATUS', $out);
+            self::assertStringContainsString('Active Workers: 2', $out);
+            self::assertStringContainsString("http://127.0.0.1:{$port}", $out);
 
             // 3. Duplicate start must fail cleanly
             [$dupCode, $dupOut] = $exec('php ' . escapeshellarg($script) . ' start -d');
@@ -151,14 +150,142 @@ PHP;
             }
             self::assertStringContainsString('gen 1) exited cleanly', (string) file_get_contents($logPath));
 
-            // 6. stop
+            // 6. stop cleans up both PID and status snapshot
             [$code, $out] = $exec('php ' . escapeshellarg($script) . ' stop');
             self::assertSame(0, $code);
             self::assertStringContainsString('stopped', $out);
+            self::assertFileDoesNotExist($pidPath);
+            self::assertFileDoesNotExist($pidPath . '.status.json');
 
             // 7. status after stop -> exit 1
             [$code] = $exec('php ' . escapeshellarg($script) . ' status');
             self::assertSame(1, $code);
+        } finally {
+            $exec('php ' . escapeshellarg($script) . ' stop');
+        }
+    }
+
+    public function testMultiServiceCliBannerStatusAndReload(): void
+    {
+        $httpPort = $this->pickFreePort();
+        $wsPort = $this->pickFreePort();
+        $pidPath = $this->tempDir . '/multi_cli.pid';
+        $logPath = $this->tempDir . '/multi_cli.log';
+        $script = $this->tempDir . '/multi_cli_entry.php';
+        $autoload = realpath(__DIR__ . '/../../vendor/autoload.php');
+
+        $phpCode = <<<PHP
+<?php
+declare(strict_types=1);
+require {$this->export($autoload)};
+
+use Owner888\\Async\\AbortSignal;
+use Owner888\\Async\\Async;
+use Owner888\\Server\\Http\\Request;
+use Owner888\\Server\\Http\\ResponseWriter;
+use Owner888\\Server\\Process\\ServerCli;
+use Owner888\\Server\\Process\\ServiceDefinition;
+use Owner888\\Server\\Process\\SupervisorConfig;
+use Owner888\\Server\\ServerConfig;
+
+\$services = [
+    ServiceDefinition::http(
+        name: 'AI-HTTP-Server',
+        server: new ServerConfig(host: '127.0.0.1', port: {$httpPort}, drainTimeout: 2.0),
+        handler: static fn (Request \$req, ResponseWriter \$res) => \$res->json(['svc' => 'http', 'pid' => getmypid()]),
+        count: 2,
+        protocol: 'http',
+    ),
+    ServiceDefinition::http(
+        name: 'IM-Chat-WS',
+        server: new ServerConfig(host: '127.0.0.1', port: {$wsPort}, drainTimeout: 2.0),
+        handler: static fn (Request \$req, ResponseWriter \$res) => \$res->json(['svc' => 'ws', 'pid' => getmypid()]),
+        count: 1,
+        protocol: 'ws',
+    ),
+    ServiceDefinition::worker(
+        name: 'Queue-Worker',
+        runner: static function (int \$idx, AbortSignal \$signal): void {
+            while (!\$signal->aborted()) {
+                Async::delay(0.03);
+            }
+        },
+        count: 1,
+        protocol: 'worker',
+    ),
+];
+
+\$config = new SupervisorConfig(
+    pidFile: {$this->export($pidPath)},
+    logFile: {$this->export($logPath)},
+);
+
+exit(ServerCli::runMulti(\$argv, \$services, \$config));
+PHP;
+        file_put_contents($script, $phpCode);
+
+        $exec = static function (string $cmd): array {
+            $output = [];
+            $code = 0;
+            exec($cmd . ' 2>&1', $output, $code);
+            return [$code, implode("\n", $output)];
+        };
+
+        try {
+            // 1. start -d displays all 3 services in the startup banner
+            [$code, $out] = $exec('php ' . escapeshellarg($script) . ' start -d');
+            self::assertSame(0, $code, "multi start -d failed: {$out}");
+            self::assertStringContainsString('AI-HTTP-Server', $out);
+            self::assertStringContainsString('IM-Chat-WS', $out);
+            self::assertStringContainsString('Queue-Worker', $out);
+            self::assertStringContainsString("http://127.0.0.1:{$httpPort}", $out);
+            self::assertStringContainsString("ws://127.0.0.1:{$wsPort}", $out);
+            self::assertStringContainsString('Start success.', $out);
+
+            // 2. status prints live table with 4 workers at Generation 1
+            [$code, $statusOut] = $exec('php ' . escapeshellarg($script) . ' status');
+            self::assertSame(0, $code);
+            self::assertStringContainsString('Active Workers: 4', $statusOut);
+            self::assertStringContainsString('Generation: 1', $statusOut);
+            self::assertStringContainsString('AI-HTTP-Server', $statusOut);
+            self::assertStringContainsString('IM-Chat-WS', $statusOut);
+            self::assertStringContainsString('Queue-Worker', $statusOut);
+
+            // 3. Both listening ports respond
+            $s = stream_socket_client("tcp://127.0.0.1:{$httpPort}", $errno, $errstr, 3.0);
+            self::assertNotFalse($s);
+            fwrite($s, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            self::assertStringContainsString('"svc":"http"', (string) stream_get_contents($s));
+            fclose($s);
+
+            $s2 = stream_socket_client("tcp://127.0.0.1:{$wsPort}", $errno, $errstr, 3.0);
+            self::assertNotFalse($s2);
+            fwrite($s2, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            self::assertStringContainsString('"svc":"ws"', (string) stream_get_contents($s2));
+            fclose($s2);
+
+            // 4. reload -> status reflects Generation: 2
+            [$code] = $exec('php ' . escapeshellarg($script) . ' reload');
+            self::assertSame(0, $code);
+
+            $deadline = microtime(true) + 4.0;
+            $statusAfter = '';
+            while (microtime(true) < $deadline) {
+                [$c, $statusAfter] = $exec('php ' . escapeshellarg($script) . ' status');
+                if ($c === 0 && str_contains($statusAfter, 'Generation: 2') && str_contains($statusAfter, 'Active Workers: 4')) {
+                    break;
+                }
+                usleep(30_000);
+            }
+            self::assertStringContainsString('Generation: 2', $statusAfter);
+            self::assertStringContainsString('Active Workers: 4', $statusAfter);
+
+            // 5. stop
+            [$code, $out] = $exec('php ' . escapeshellarg($script) . ' stop');
+            self::assertSame(0, $code);
+            self::assertStringContainsString('stopped', $out);
+            self::assertFileDoesNotExist($pidPath);
+            self::assertFileDoesNotExist($pidPath . '.status.json');
         } finally {
             $exec('php ' . escapeshellarg($script) . ' stop');
         }
