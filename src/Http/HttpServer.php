@@ -146,8 +146,10 @@ final class HttpServer
      */
     public function serve(): void
     {
+        if ($this->stopping) {
+            return;
+        }
         $this->listen();
-        $this->stopping = false;
         $this->acceptAbort = new AbortController();
 
         try {

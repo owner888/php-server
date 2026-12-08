@@ -685,4 +685,21 @@ final class HttpServerTest extends TestCase
             },
         );
     }
+
+    public function testStopBeforeServeReturnsImmediately(): void
+    {
+        Async::run(static function (): void {
+            $server = new HttpServer(
+                static fn (Request $req, ResponseWriter $res) => $res->text('ok'),
+                new ServerConfig(host: '127.0.0.1', port: 0, drainTimeout: 1.0),
+            );
+            $server->listen();
+            $serveFuture = Async::spawn(static fn () => $server->serve());
+            // Stop synchronously before the spawned serve() Fiber even enters its accept loop
+            $server->stop();
+            $serveFuture->await();
+        });
+
+        self::assertTrue(true);
+    }
 }
