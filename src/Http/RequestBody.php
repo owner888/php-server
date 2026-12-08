@@ -32,8 +32,9 @@ final class RequestBody implements IteratorAggregate
         private readonly bool $chunked,
         private readonly int $maxBytes,
         private readonly float $timeout,
+        private ?string $inlineContent = null,
     ) {
-        if (!$chunked && ($contentLength === null || $contentLength === 0)) {
+        if ($inlineContent === null && !$chunked && ($contentLength === null || $contentLength === 0)) {
             $this->consumed = true;
         }
     }
@@ -41,6 +42,16 @@ final class RequestBody implements IteratorAggregate
     public static function empty(): self
     {
         return new self(null, 0, false, 0, 0.0);
+    }
+
+    /** Create an in-memory request body from a string (for tests or synthetic requests). */
+    public static function fromString(string $content): self
+    {
+        if ($content === '') {
+            return self::empty();
+        }
+        $len = strlen($content);
+        return new self(null, $len, false, $len, 0.0, $content);
     }
 
     public static function fixed(Connection $connection, int $length, int $maxBytes, float $timeout): self
@@ -76,6 +87,15 @@ final class RequestBody implements IteratorAggregate
             throw new LogicException('RequestBody stream can only be iterated once');
         }
         $this->started = true;
+
+        if ($this->inlineContent !== null) {
+            $content = $this->inlineContent;
+            $this->inlineContent = null;
+            $this->bytesRead = strlen($content);
+            $this->consumed = true;
+            yield $content;
+            return;
+        }
 
         if ($this->connection === null) {
             $this->consumed = true;
