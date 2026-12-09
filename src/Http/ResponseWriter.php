@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Owner888\Server\Http;
 
+use Fiber;
 use LogicException;
 use Owner888\Async\AbortSignal;
+use Owner888\Async\Deferred;
+use Owner888\Async\Loop;
 use Owner888\Server\Connection;
 use Owner888\Server\ServerError;
 use Owner888\Server\WebSocket\Handshake;
@@ -479,6 +482,7 @@ final class ResponseWriter
 
             if (!$this->headRequest && $size > 0) {
                 $remaining = $size;
+                $chunksSent = 0;
                 while ($remaining > 0 && $this->connection->isOpen() && !$this->connection->signal->aborted()) {
                     $chunk = fread($handle, min($chunkSize, $remaining));
                     if ($chunk === false) {
@@ -489,6 +493,14 @@ final class ResponseWriter
                     }
                     $remaining -= strlen($chunk);
                     $this->connection->write($chunk, $this->writeTimeout);
+                    // Yield cooperatively between disk chunks when running inside a Fiber so fast
+                    // large-file transfers (where kernel send buffers stay writable) never starve
+                    // sibling connections or timers on the event loop.
+                    if ($remaining > 0 && (++$chunksSent % 4) === 0 && Fiber::getCurrent() !== null) {
+                        $deferred = new Deferred();
+                        Loop::scheduler()->defer(static fn () => $deferred->complete(null));
+                        $deferred->future->await();
+                    }
                 }
                 $completed = $remaining === 0;
             } else {
