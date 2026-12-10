@@ -282,9 +282,14 @@ final class HttpServer
     private function handleConnection(Connection $conn): void
     {
         $firstRequest = true;
+        $emptyBody = RequestBody::empty();
+        $headerTimeout = $this->config->headerTimeout;
+        $idleTimeout = $this->config->idleTimeout;
+        $writeTimeout = $this->config->writeTimeout;
+        $handler = $this->handler;
 
         while ($conn->isOpen() && !$this->stopping) {
-            $timeout = $firstRequest ? $this->config->headerTimeout : $this->config->idleTimeout;
+            $timeout = $firstRequest ? $headerTimeout : $idleTimeout;
 
             if (!$firstRequest && !$conn->hasBufferedData()) {
                 $conn->idle = true;
@@ -308,16 +313,17 @@ final class HttpServer
                 return;
             }
 
-            $wantKeepAlive = $request->keepAlive() && !$this->stopping;
+            $wantKeepAlive = !$this->stopping
+                && (!isset($request->headers['connection']) ? $request->protocolVersion !== '1.0' : $request->keepAlive());
             $writer = new ResponseWriter(
                 connection: $conn,
-                writeTimeout: $this->config->writeTimeout,
+                writeTimeout: $writeTimeout,
                 keepAlive: $wantKeepAlive,
                 headRequest: $request->method === 'HEAD',
             );
 
             try {
-                ($this->handler)($request, $writer);
+                $handler($request, $writer);
                 if (!$writer->isFinished() && $conn->isOpen()) {
                     $writer->end();
                 }
@@ -342,7 +348,7 @@ final class HttpServer
             }
 
             // Ensure any unread request body does not desync the next Keep-Alive request
-            if (!$request->body->isConsumed()) {
+            if ($request->body !== $emptyBody && !$request->body->isConsumed()) {
                 try {
                     if (!$request->body->drain()) {
                         return;

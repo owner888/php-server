@@ -479,19 +479,18 @@ final class Connection
         }
 
         $this->readFiber = $fiber;
-        if ($this->readLoopIsNative) {
-            /** @var Loop $loop */
-            $loop->noteSuspend();
+        if (!$this->readLoopIsNative || !$loop->watchingStalls) {
+            Fiber::suspend();
+            return;
         }
+        /** @var Loop $loop */
+        $loop->noteSuspend();
         try {
             Fiber::suspend();
         } finally {
             $this->readFiber = null;
             $this->readDeadline = 0.0;
-            if ($this->readLoopIsNative) {
-                /** @var Loop $loop */
-                $loop->noteResume();
-            }
+            $loop->noteResume();
         }
     }
 

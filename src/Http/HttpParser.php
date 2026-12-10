@@ -19,6 +19,9 @@ final class HttpParser
     /** Disallowed control characters in header field values (0x00-0x08, 0x0A-0x1F, 0x7F) */
     private const string HEADER_VALUE_CTL = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x7F";
 
+    /** Disallowed control characters across an entire header block (excludes \r, \n, \t) */
+    private const string HEADER_BLOCK_CTL = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0B\x0C\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x7F";
+
     /** Disallowed characters in request-target (0x00-0x20, 0x7F) */
     private const string TARGET_DISALLOWED = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\x7F";
 
@@ -81,6 +84,14 @@ final class HttpParser
         }
 
         $totalLen = strlen($rawHeaders);
+        if ($totalLen === 0) {
+            throw new ProtocolException(400, 'Empty request line');
+        }
+        // Single upfront control-character scan across the whole header block
+        if (strcspn($rawHeaders, self::HEADER_BLOCK_CTL) !== $totalLen) {
+            throw new ProtocolException(400, 'Invalid control character in header value');
+        }
+
         $firstCrlf = strpos($rawHeaders, "\r\n");
         $reqLineEnd = $firstCrlf === false ? $totalLen : $firstCrlf;
 
@@ -106,36 +117,53 @@ final class HttpParser
             }
         }
 
-        $method = substr($rawHeaders, 0, $sp1);
+        // Zero-allocation interned string fast path for GET / POST
+        if ($sp1 === 3 && $rawHeaders[0] === 'G' && $rawHeaders[1] === 'E' && $rawHeaders[2] === 'T') {
+            $method = 'GET';
+            $methodValid = true;
+        } elseif ($sp1 === 4 && $rawHeaders[0] === 'P' && $rawHeaders[1] === 'O' && $rawHeaders[2] === 'S' && $rawHeaders[3] === 'T') {
+            $method = 'POST';
+            $methodValid = true;
+        } else {
+            $method = substr($rawHeaders, 0, $sp1);
+            $methodValid = isset(self::COMMON_METHODS[$method]) || ctype_upper($method);
+        }
+
         $tStart = $sp1 + 1;
         $tLen = $sp2 - $tStart;
         $target = ($rawHeaders[$tStart] === ' ' || $rawHeaders[$tStart] === "\t" || $rawHeaders[$sp2 - 1] === ' ' || $rawHeaders[$sp2 - 1] === "\t")
             ? trim(substr($rawHeaders, $tStart, $tLen), " \t")
             : substr($rawHeaders, $tStart, $tLen);
-        $proto = substr($rawHeaders, $sp2 + 1, $reqLineEnd - $sp2 - 1);
 
-        if ((!isset(self::COMMON_METHODS[$method]) && !ctype_upper($method)) || $target === '' || strcspn($target, self::TARGET_DISALLOWED) !== strlen($target)) {
+        if (!$methodValid || $target === '' || strcspn($target, self::TARGET_DISALLOWED) !== strlen($target)) {
             throw new ProtocolException(400, 'Malformed request line');
         }
 
-        if ($proto === 'HTTP/1.1') {
+        $protoLen = $reqLineEnd - $sp2 - 1;
+        if ($protoLen === 8 && substr_compare($rawHeaders, 'HTTP/1.1', $sp2 + 1, 8) === 0) {
             $protocolVersion = '1.1';
-        } elseif ($proto === 'HTTP/1.0') {
+        } elseif ($protoLen === 8 && substr_compare($rawHeaders, 'HTTP/1.0', $sp2 + 1, 8) === 0) {
             $protocolVersion = '1.0';
-        } elseif (preg_match('~^HTTP/(\d+)\.(\d+)$~', $proto, $vm)) {
-            throw new ProtocolException(505, "Unsupported HTTP version HTTP/{$vm[1]}.{$vm[2]}");
         } else {
+            $proto = substr($rawHeaders, $sp2 + 1, $protoLen);
+            if (preg_match('~^HTTP/(\d+)\.(\d+)$~', $proto, $vm)) {
+                throw new ProtocolException(505, "Unsupported HTTP version HTTP/{$vm[1]}.{$vm[2]}");
+            }
             throw new ProtocolException(400, 'Malformed request line');
         }
 
         // Zero-explode pointer-offset header parsing
         $headers = [];
+        $crlfCount = 0;
         if ($firstCrlf !== false) {
+            $crlfCount = 1;
             $pos = $firstCrlf + 2;
             while ($pos < $totalLen) {
                 $lineEnd = strpos($rawHeaders, "\r\n", $pos);
                 if ($lineEnd === false) {
                     $lineEnd = $totalLen;
+                } else {
+                    $crlfCount++;
                 }
                 $colon = strpos($rawHeaders, ':', $pos);
                 if ($colon === false || $colon >= $lineEnd || $colon === $pos) {
@@ -162,12 +190,14 @@ final class HttpParser
                 } else {
                     $value = substr($rawHeaders, $vStart, $lineEnd - $vStart);
                 }
-                if ($value !== '' && strcspn($value, self::HEADER_VALUE_CTL) !== strlen($value)) {
-                    throw new ProtocolException(400, 'Invalid control character in header value');
-                }
                 $headers[$lower][] = $value;
                 $pos = $lineEnd + 2;
             }
+        }
+
+        // Reject any bare \r or \n not part of a valid \r\n line delimiter (RFC 9112 security guard)
+        if (substr_count($rawHeaders, "\r") !== $crlfCount || substr_count($rawHeaders, "\n") !== $crlfCount) {
+            throw new ProtocolException(400, 'Invalid control character in header value');
         }
 
         if ($protocolVersion === '1.1' && !isset($headers['host'])) {
