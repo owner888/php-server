@@ -198,6 +198,39 @@ final class ResponseWriter
         return $this->keepAlive && !$this->sseMode && $this->connection->isOpen();
     }
 
+    private const string JSON_200_KA_PREFIX = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: keep-alive\r\nContent-Length: ";
+
+    private const string JSON_200_CLOSE_PREFIX = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: ";
+
+    /**
+     * Ultra-fast path for sending a pre-encoded JSON body (avoids header array allocation & validation).
+     *
+     * @param array<string, string|list<string>> $headers
+     */
+    public function sendJsonRaw(string $encodedJson, int $status = 200, array $headers = []): void
+    {
+        if (
+            !$this->finished
+            && !$this->headersSent
+            && $this->headers === []
+            && !$this->headRequest
+            && $status === 200
+            && $this->status === 200
+            && $headers === []
+        ) {
+            $prefix = $this->keepAlive ? self::JSON_200_KA_PREFIX : self::JSON_200_CLOSE_PREFIX;
+            $this->headersSent = true;
+            $this->connection->write($prefix . strlen($encodedJson) . "\r\n\r\n" . $encodedJson, $this->writeTimeout);
+            $this->finished = true;
+            return;
+        }
+
+        if (!isset($this->headers['content-type']) && !self::hasHeaderKey($headers, 'content-type')) {
+            $headers = ['Content-Type' => 'application/json; charset=utf-8'] + $headers;
+        }
+        $this->send($encodedJson, $status, $headers);
+    }
+
     /**
      * Send a complete fixed-length response and finish.
      *
@@ -223,7 +256,7 @@ final class ResponseWriter
         ) {
             $len = strlen($body);
             $conn = $this->keepAlive ? 'keep-alive' : 'close';
-            $out = "HTTP/1.1 200 OK\r\nContent-Type: {$headers['Content-Type']}\r\nContent-Length: {$len}\r\nConnection: {$conn}\r\n\r\n{$body}";
+            $out = "HTTP/1.1 200 OK\r\nContent-Type: {$headers['Content-Type']}\r\nConnection: {$conn}\r\nContent-Length: {$len}\r\n\r\n{$body}";
             $this->headersSent = true;
             $this->connection->write($out, $this->writeTimeout);
             $this->finished = true;

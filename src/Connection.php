@@ -35,6 +35,11 @@ final class Connection
 
     public readonly string $remoteAddress;
 
+    /** Whether this connection is currently idle between Keep-Alive requests */
+    public bool $idle = false;
+
+    private bool $signalAborted = false;
+
     /**
      * All in-flight readiness awaits on this connection, settled immediately on `close()`.
      *
@@ -46,6 +51,8 @@ final class Connection
     private ?string $readWatcher = null;
 
     private ?Scheduler $readWatcherLoop = null;
+
+    private bool $readLoopIsNative = false;
 
     private ?Fiber $readFiber = null;
 
@@ -118,23 +125,47 @@ final class Connection
         ?AbortSignal $signal = null,
     ): ?string {
         $delimLen = strlen($delimiter);
+
+        // Fast path: empty buffer — read one chunk and slice directly without readBuffer copy/churn
+        if ($this->readBuffer === '') {
+            $chunk = $this->readFromSocket(min(65536, $maxBytes + $delimLen), $timeout, $signal);
+            if ($chunk === '') {
+                return null;
+            }
+            $pos = strpos($chunk, $delimiter);
+            if ($pos !== false) {
+                if ($pos > $maxBytes) {
+                    throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
+                }
+                $after = $pos + $delimLen;
+                if ($after < strlen($chunk)) {
+                    $this->readBuffer = substr($chunk, $after);
+                }
+                return substr($chunk, 0, $pos);
+            }
+            if (strlen($chunk) > $maxBytes) {
+                throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
+            }
+            $this->readBuffer = $chunk;
+        }
+
         $deadline = null;
 
         while (true) {
-            if ($this->readBuffer !== '') {
-                $pos = strpos($this->readBuffer, $delimiter);
-                if ($pos !== false) {
-                    if ($pos > $maxBytes) {
-                        throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
-                    }
-                    $line = substr($this->readBuffer, 0, $pos);
-                    $this->readBuffer = substr($this->readBuffer, $pos + $delimLen);
-                    return $line;
-                }
-
-                if (strlen($this->readBuffer) > $maxBytes) {
+            $bufLen = strlen($this->readBuffer);
+            $pos = strpos($this->readBuffer, $delimiter);
+            if ($pos !== false) {
+                if ($pos > $maxBytes) {
                     throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
                 }
+                $line = substr($this->readBuffer, 0, $pos);
+                $after = $pos + $delimLen;
+                $this->readBuffer = $after < $bufLen ? substr($this->readBuffer, $after) : '';
+                return $line;
+            }
+
+            if ($bufLen > $maxBytes) {
+                throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
             }
 
             if ($deadline === null) {
@@ -145,10 +176,9 @@ final class Connection
             }
 
             $chunk = $this->readFromSocket(
-                min(65536, $maxBytes - strlen($this->readBuffer) + $delimLen),
+                min(65536, $maxBytes - $bufLen + $delimLen),
                 $remaining,
                 $signal,
-                $deadline,
             );
             if ($chunk === '') {
                 if ($this->readBuffer === '') {
@@ -206,15 +236,54 @@ final class Connection
             return;
         }
 
-        $this->assertOpen();
+        if ($this->stream === null) {
+            throw new ServerError('Connection is closed');
+        }
+        if ($this->signalAborted) {
+            $this->signal->throwIfAborted();
+        }
+        if ($signal !== null) {
+            $signal->throwIfAborted();
+        }
+
         $total = strlen($data);
-        $offset = 0;
+        $written = @fwrite($this->stream, $data);
+        if ($written === $total) {
+            return;
+        }
+
+        if ($written === false) {
+            $err = error_get_last();
+            $warning = is_array($err) ? (string) ($err['message'] ?? '') : '';
+            $reason = $warning !== '' ? "Write failed: {$warning}" : 'Write failed';
+            $this->close($reason);
+            throw new ServerError($reason);
+        }
+
+        $offset = $written;
         $deadline = null;
 
+        if ($written === 0) {
+            if ($this->stream === null || feof($this->stream)) {
+                $this->close('Connection closed by peer');
+                throw new ServerError('Connection closed by peer');
+            }
+            $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+            $this->awaitReady(true, $timeout, $signal);
+        } elseif ($timeout > 0.0) {
+            $deadline = microtime(true) + $timeout;
+        }
+
         while ($offset < $total) {
-            $this->signal->throwIfAborted();
-            $signal?->throwIfAborted();
-            $this->assertOpen();
+            if ($this->signalAborted) {
+                $this->signal->throwIfAborted();
+            }
+            if ($signal !== null) {
+                $signal->throwIfAborted();
+            }
+            if ($this->stream === null) {
+                throw new ServerError('Connection is closed');
+            }
 
             $slice = $offset === 0 ? $data : substr($data, $offset);
             $written = @fwrite($this->stream, $slice);
@@ -262,6 +331,7 @@ final class Connection
      */
     public function close(string $reason = 'Connection closed'): void
     {
+        $this->signalAborted = true;
         $this->abortController->abort($reason);
 
         // Cancel persistent read watcher & reusable timer BEFORE closing the stream
@@ -306,15 +376,19 @@ final class Connection
         int $maxBytes,
         float $timeout,
         ?AbortSignal $signal,
-        ?float $precomputedDeadline = null,
     ): string {
-        $this->assertOpen();
-        $deadline = $precomputedDeadline;
+        $deadline = null;
 
         while (true) {
-            $this->signal->throwIfAborted();
-            $signal?->throwIfAborted();
-            $this->assertOpen();
+            if ($this->signalAborted) {
+                $this->signal->throwIfAborted();
+            }
+            if ($signal !== null) {
+                $signal->throwIfAborted();
+            }
+            if ($this->stream === null) {
+                throw new ServerError('Connection is closed');
+            }
 
             $data = @fread($this->stream, $maxBytes);
 
@@ -331,6 +405,7 @@ final class Connection
             }
 
             if ($this->stream === null || feof($this->stream)) {
+                $this->signalAborted = true;
                 $this->abortController->abort('Peer closed connection');
                 return '';
             }
@@ -367,6 +442,7 @@ final class Connection
             $this->readTimer = null;
             $this->readTimerAt = 0.0;
             $this->readWatcherLoop = $loop;
+            $this->readLoopIsNative = $loop instanceof Loop;
         }
 
         if ($this->readWatcher === null) {
@@ -403,7 +479,8 @@ final class Connection
         }
 
         $this->readFiber = $fiber;
-        if ($loop instanceof Loop) {
+        if ($this->readLoopIsNative) {
+            /** @var Loop $loop */
             $loop->noteSuspend();
         }
         try {
@@ -411,7 +488,8 @@ final class Connection
         } finally {
             $this->readFiber = null;
             $this->readDeadline = 0.0;
-            if ($loop instanceof Loop) {
+            if ($this->readLoopIsNative) {
+                /** @var Loop $loop */
                 $loop->noteResume();
             }
         }

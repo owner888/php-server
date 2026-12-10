@@ -50,9 +50,6 @@ final class HttpServer
     /** @var array<int, Connection> */
     private array $connections = [];
 
-    /** @var array<int, true> Connection IDs currently idle waiting for next Keep-Alive request */
-    private array $idleConnections = [];
-
     /** @var ?Deferred<null> */
     private ?Deferred $drained = null;
 
@@ -190,9 +187,10 @@ final class HttpServer
 
                 Async::spawn(function () use ($conn, $connId): void {
                     try {
-                        $this->handleConnection($conn, $connId);
+                        $this->handleConnection($conn);
                     } finally {
-                        unset($this->connections[$connId], $this->idleConnections[$connId]);
+                        unset($this->connections[$connId]);
+                        $conn->idle = false;
                         $conn->close('Connection finished');
                         if ($this->stopping && $this->connections === [] && $this->drained !== null && !$this->drained->isComplete()) {
                             $this->drained->complete(null);
@@ -220,8 +218,10 @@ final class HttpServer
         $this->closeListeningSocket();
 
         // Immediately close idle Keep-Alive connections; active in-flight ones finish naturally
-        foreach (array_keys($this->idleConnections) as $connId) {
-            $this->connections[$connId]?->close('Server shutting down');
+        foreach ($this->connections as $conn) {
+            if ($conn->idle) {
+                $conn->close('Server shutting down');
+            }
         }
     }
 
@@ -279,7 +279,7 @@ final class HttpServer
         return null;
     }
 
-    private function handleConnection(Connection $conn, int $connId): void
+    private function handleConnection(Connection $conn): void
     {
         $firstRequest = true;
 
@@ -287,21 +287,21 @@ final class HttpServer
             $timeout = $firstRequest ? $this->config->headerTimeout : $this->config->idleTimeout;
 
             if (!$firstRequest && !$conn->hasBufferedData()) {
-                $this->idleConnections[$connId] = true;
+                $conn->idle = true;
             }
 
             try {
                 $request = HttpParser::parse($conn, $this->config, $timeout);
             } catch (ProtocolException $e) {
-                unset($this->idleConnections[$connId]);
+                $conn->idle = false;
                 $this->sendErrorSafe($conn, $e->statusCode, $e->getMessage());
                 return;
             } catch (AbortError|ServerError) {
-                unset($this->idleConnections[$connId]);
+                $conn->idle = false;
                 return;
             }
 
-            unset($this->idleConnections[$connId]);
+            $conn->idle = false;
             $firstRequest = false;
 
             if ($request === null) {
@@ -361,8 +361,10 @@ final class HttpServer
         }
 
         // Close any idle connections immediately
-        foreach (array_keys($this->idleConnections) as $connId) {
-            $this->connections[$connId]?->close('Server shutting down');
+        foreach ($this->connections as $conn) {
+            if ($conn->idle) {
+                $conn->close('Server shutting down');
+            }
         }
 
         if ($this->connections === []) {

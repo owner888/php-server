@@ -22,6 +22,17 @@ final class HttpParser
     /** Disallowed characters in request-target (0x00-0x20, 0x7F) */
     private const string TARGET_DISALLOWED = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\x7F";
 
+    /** Fast O(1) whitelist for standard HTTP methods (skips ctype_upper) */
+    private const array COMMON_METHODS = [
+        'GET' => true,
+        'POST' => true,
+        'PUT' => true,
+        'DELETE' => true,
+        'PATCH' => true,
+        'HEAD' => true,
+        'OPTIONS' => true,
+    ];
+
     /** Fast lowercase map for the most common HTTP/1.1 request header names */
     private const array COMMON_HEADERS = [
         'Host' => 'host',
@@ -71,24 +82,39 @@ final class HttpParser
 
         $totalLen = strlen($rawHeaders);
         $firstCrlf = strpos($rawHeaders, "\r\n");
-        $requestLine = $firstCrlf === false ? $rawHeaders : substr($rawHeaders, 0, $firstCrlf);
+        $reqLineEnd = $firstCrlf === false ? $totalLen : $firstCrlf;
 
-        if ($requestLine === '') {
+        if ($reqLineEnd === 0) {
             throw new ProtocolException(400, 'Empty request line');
         }
 
-        // Fast RFC 9112 request-line parsing: METHOD SP request-target SP HTTP/1.x
-        $sp1 = strpos($requestLine, ' ');
-        $sp2 = strrpos($requestLine, ' ');
-        if ($sp1 === false || $sp2 === false || $sp1 === 0 || $sp2 <= $sp1 + 1) {
+        // Fast RFC 9112 request-line parsing directly on $rawHeaders: METHOD SP request-target SP HTTP/1.x
+        $sp1 = strpos($rawHeaders, ' ');
+        if ($sp1 === false || $sp1 === 0 || $sp1 >= $reqLineEnd) {
             throw new ProtocolException(400, 'Malformed request line');
         }
+        $sp2 = strpos($rawHeaders, ' ', $sp1 + 1);
+        if ($sp2 === false || $sp2 >= $reqLineEnd || $sp2 <= $sp1 + 1) {
+            throw new ProtocolException(400, 'Malformed request line');
+        }
+        // Fallback to last space in request line if extra spaces existed around target
+        $nextSp = strpos($rawHeaders, ' ', $sp2 + 1);
+        if ($nextSp !== false && $nextSp < $reqLineEnd) {
+            $sp2 = strrpos($rawHeaders, ' ', $reqLineEnd - $totalLen);
+            if ($sp2 === false || $sp2 <= $sp1 + 1) {
+                throw new ProtocolException(400, 'Malformed request line');
+            }
+        }
 
-        $method = substr($requestLine, 0, $sp1);
-        $target = trim(substr($requestLine, $sp1 + 1, $sp2 - $sp1 - 1), " \t");
-        $proto = substr($requestLine, $sp2 + 1);
+        $method = substr($rawHeaders, 0, $sp1);
+        $tStart = $sp1 + 1;
+        $tLen = $sp2 - $tStart;
+        $target = ($rawHeaders[$tStart] === ' ' || $rawHeaders[$tStart] === "\t" || $rawHeaders[$sp2 - 1] === ' ' || $rawHeaders[$sp2 - 1] === "\t")
+            ? trim(substr($rawHeaders, $tStart, $tLen), " \t")
+            : substr($rawHeaders, $tStart, $tLen);
+        $proto = substr($rawHeaders, $sp2 + 1, $reqLineEnd - $sp2 - 1);
 
-        if (!ctype_upper($method) || $target === '' || strcspn($target, self::TARGET_DISALLOWED) !== strlen($target)) {
+        if ((!isset(self::COMMON_METHODS[$method]) && !ctype_upper($method)) || $target === '' || strcspn($target, self::TARGET_DISALLOWED) !== strlen($target)) {
             throw new ProtocolException(400, 'Malformed request line');
         }
 
@@ -117,15 +143,28 @@ final class HttpParser
                 }
                 $nameLen = $colon - $pos;
                 $name = substr($rawHeaders, $pos, $nameLen);
-                // RFC 9110 token characters only (no whitespace before colon)
-                if (strspn($name, self::TOKEN_CHARS) !== $nameLen) {
-                    throw new ProtocolException(400, 'Invalid header name');
+                // Common headers are pre-validated RFC 9110 tokens; skip strspn + strtolower
+                $lower = self::COMMON_HEADERS[$name] ?? null;
+                if ($lower === null) {
+                    if (strspn($name, self::TOKEN_CHARS) !== $nameLen) {
+                        throw new ProtocolException(400, 'Invalid header name');
+                    }
+                    $lower = strtolower($name);
                 }
-                $value = trim(substr($rawHeaders, $colon + 1, $lineEnd - $colon - 1), " \t");
+                $vStart = $colon + 1;
+                if ($vStart < $lineEnd && $rawHeaders[$vStart] === ' ') {
+                    $vStart++;
+                }
+                if ($vStart >= $lineEnd) {
+                    $value = '';
+                } elseif ($rawHeaders[$vStart] === ' ' || $rawHeaders[$vStart] === "\t" || $rawHeaders[$lineEnd - 1] === ' ' || $rawHeaders[$lineEnd - 1] === "\t") {
+                    $value = trim(substr($rawHeaders, $vStart, $lineEnd - $vStart), " \t");
+                } else {
+                    $value = substr($rawHeaders, $vStart, $lineEnd - $vStart);
+                }
                 if ($value !== '' && strcspn($value, self::HEADER_VALUE_CTL) !== strlen($value)) {
                     throw new ProtocolException(400, 'Invalid control character in header value');
                 }
-                $lower = self::COMMON_HEADERS[$name] ?? strtolower($name);
                 $headers[$lower][] = $value;
                 $pos = $lineEnd + 2;
             }
