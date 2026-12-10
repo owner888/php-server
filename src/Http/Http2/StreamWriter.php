@@ -21,6 +21,16 @@ use Stringable;
 /** Same public response API, with HEADERS/DATA frames instead of HTTP/1.1 serialization. */
 final class StreamWriter extends ResponseWriter
 {
+    private const string HEADER_NAME_CHARS = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz";
+    private const array FORBIDDEN_HEADERS = [
+        'connection' => true,
+        'keep-alive' => true,
+        'proxy-connection' => true,
+        'transfer-encoding' => true,
+        'upgrade' => true,
+        'te' => true,
+    ];
+
     private ?int $declaredLength = null;
     private int $sentBytes = 0;
 
@@ -281,10 +291,7 @@ final class StreamWriter extends ResponseWriter
         }
         $fields = [[':status', (string) $this->status]];
         foreach ($this->headers as $name => $entry) {
-            if (in_array($name, ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'], true)) {
-                continue;
-            }
-            if (!preg_match('/^[!#$%&\'*+.^_`|~0-9a-z-]+$/D', $name)) {
+            if (isset(self::FORBIDDEN_HEADERS[$name]) || $name === '' || strspn($name, self::HEADER_NAME_CHARS) !== strlen($name)) {
                 continue;
             }
             foreach ($entry['values'] as $value) {

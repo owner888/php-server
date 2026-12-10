@@ -55,7 +55,7 @@ final class Session
         $this->decoder = new HpackDecoder();
         // Earlier php-http releases remain functional without the metadata optimization.
         $this->metadataCacheSupported = method_exists($this->decoder, 'lastBlockIsReusable');
-        $this->encoder = new HpackEncoder();
+        $this->encoder = new HpackEncoder(huffman: false);
         $this->writes = new Mutex();
     }
 
