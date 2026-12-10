@@ -11,7 +11,7 @@ use LogicException;
 use Owner888\Server\Connection;
 
 /**
- * Streaming HTTP/1.1 request body (`Content-Length` or `Transfer-Encoding: chunked`).
+ * Streaming HTTP request body (HTTP/1.1 fixed/chunked or HTTP/2 DATA).
  *
  * Iterate it chunk by chunk for constant-memory streaming, or call `all()` / `json()`
  * for ordinary API payloads.
@@ -33,8 +33,9 @@ final class RequestBody implements IteratorAggregate
         private readonly int $maxBytes,
         private readonly float $timeout,
         private ?string $inlineContent = null,
+        private readonly ?\Closure $streamSource = null,
     ) {
-        if ($inlineContent === null && !$chunked && ($contentLength === null || $contentLength === 0)) {
+        if ($streamSource === null && $inlineContent === null && !$chunked && ($contentLength === null || $contentLength === 0)) {
             $this->consumed = true;
         }
     }
@@ -54,6 +55,12 @@ final class RequestBody implements IteratorAggregate
         }
         $len = strlen($content);
         return new self(null, $len, false, $len, 0.0, $content);
+    }
+
+    /** @param \Closure(): iterable<string> $source */
+    public static function fromStream(\Closure $source, int $maxBytes): self
+    {
+        return new self(null, null, false, $maxBytes, 0.0, streamSource: $source);
     }
 
     public static function fixed(Connection $connection, int $length, int $maxBytes, float $timeout): self
@@ -89,6 +96,18 @@ final class RequestBody implements IteratorAggregate
             throw new LogicException('RequestBody stream can only be iterated once');
         }
         $this->started = true;
+
+        if ($this->streamSource !== null) {
+            foreach (($this->streamSource)() as $chunk) {
+                $this->bytesRead += strlen($chunk);
+                if ($this->bytesRead > $this->maxBytes) {
+                    throw new ProtocolException(413, 'Request body exceeds configured limit');
+                }
+                yield $chunk;
+            }
+            $this->consumed = true;
+            return;
+        }
 
         if ($this->inlineContent !== null) {
             $content = $this->inlineContent;

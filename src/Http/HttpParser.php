@@ -250,6 +250,7 @@ final class HttpParser
             body: $body,
             remoteAddress: $connection->remoteAddress,
             signal: $connection->signal,
+            scheme: $connection->scheme(),
         );
     }
 

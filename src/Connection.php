@@ -29,6 +29,8 @@ final class Connection
 
     private string $readBuffer = '';
 
+    private bool $tlsEnabled = false;
+
     private readonly AbortController $abortController;
 
     public readonly AbortSignal $signal;
@@ -87,6 +89,82 @@ final class Connection
     public function hasBufferedData(): bool
     {
         return $this->readBuffer !== '';
+    }
+
+    public function scheme(): string
+    {
+        return $this->tlsEnabled ? 'https' : 'http';
+    }
+
+    /** Detect a protocol preface without consuming the bytes from the HTTP parser. */
+    public function hasPrefix(string $prefix, float $timeout): bool
+    {
+        $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+        while (true) {
+            if (str_starts_with($this->readBuffer, $prefix)) {
+                return true;
+            }
+            if (!str_starts_with($prefix, $this->readBuffer)) {
+                return false;
+            }
+            $chunk = $this->readFromSocket(65536, $this->remainingTimeout($deadline), null);
+            if ($chunk === '') {
+                return false;
+            }
+            $this->readBuffer .= $chunk;
+        }
+    }
+
+    /** Perform an explicit server-side TLS handshake before reading application bytes. */
+    public function negotiateTls(TlsConfig $config, bool $http2 = false): ?string
+    {
+        $this->assertOpen();
+        if ($this->tlsEnabled || $this->readBuffer !== '') {
+            throw new ServerError('TLS must be negotiated before HTTP parsing');
+        }
+        $options = [
+            'local_cert' => $config->certificate,
+            'alpn_protocols' => $http2 ? 'h2,http/1.1' : 'http/1.1',
+            'disable_compression' => true,
+            'verify_peer' => false, // This listener does not request a client certificate.
+            'verify_peer_name' => false,
+        ];
+        if ($config->privateKey !== null) {
+            $options['local_pk'] = $config->privateKey;
+        }
+        if ($config->passphrase !== null) {
+            $options['passphrase'] = $config->passphrase;
+        }
+        if ($http2) {
+            // Restrict TLS 1.2 to forward-secret AEAD suites; TLS 1.3 uses its own suites.
+            $options['ciphers'] = 'ECDHE+AESGCM:ECDHE+CHACHA20';
+        }
+        foreach ($options as $key => $value) {
+            if (!stream_context_set_option($this->stream, 'ssl', $key, $value)) {
+                throw new ServerError('Unable to configure TLS listener');
+            }
+        }
+        $deadline = microtime(true) + $config->handshakeTimeout;
+        while (true) {
+            $this->signal->throwIfAborted();
+            $this->assertOpen();
+            [$done, $warning] = self::capturingWarnings(fn () => stream_socket_enable_crypto(
+                $this->stream,
+                true,
+                STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER,
+            ));
+            if ($done === true) {
+                $this->tlsEnabled = true;
+                $protocol = stream_get_meta_data($this->stream)['crypto']['alpn_protocol'] ?? null;
+                return is_string($protocol) ? $protocol : null;
+            }
+            if ($done === false) {
+                throw new ServerError('TLS handshake failed' . ($warning !== '' ? ': ' . $warning : ''));
+            }
+            // PHP returns 0 for an incomplete non-blocking handshake. Wait for the peer
+            // using the existing scheduler rather than spinning on an always-writable socket.
+            $this->awaitReady(false, $this->remainingTimeout($deadline), null);
+        }
     }
 
     /**
@@ -196,7 +274,7 @@ final class Connection
      *
      * @throws ServerError on premature EOF or timeout
      */
-    public function readExact(int $length, float $timeout = 0.0, ?AbortSignal $signal = null): string
+    public function readExact(int $length, float $timeout = 0.0, ?AbortSignal $signal = null, bool $readAhead = false): string
     {
         if ($length <= 0) {
             return '';
@@ -207,7 +285,8 @@ final class Connection
         while (strlen($this->readBuffer) < $length) {
             $remaining = $this->remainingTimeout($deadline);
             $need = $length - strlen($this->readBuffer);
-            $chunk = $this->readFromSocket(min(65536, $need), $remaining, $signal);
+            // Protocol frame readers can keep the next header/payload in the same bounded buffer.
+            $chunk = $this->readFromSocket($readAhead ? 65536 : min(65536, $need), $remaining, $signal);
             if ($chunk === '') {
                 throw new ServerError("Unexpected EOF: needed {$length} bytes, got " . strlen($this->readBuffer));
             }

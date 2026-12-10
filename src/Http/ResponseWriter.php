@@ -23,7 +23,7 @@ use Throwable;
  * Supports fixed-length responses (`send()`, `json()`, `text()`, `file()`),
  * automatic chunked streaming (`write()`, `stream()`), and Server-Sent Events (`sse()`).
  */
-final class ResponseWriter
+class ResponseWriter
 {
     public const int DEFAULT_FILE_CHUNK_SIZE = 65536;
 
@@ -97,18 +97,18 @@ final class ResponseWriter
         'ttf'   => 'font/ttf',
     ];
 
-    private int $status = 200;
+    protected int $status = 200;
 
     /** @var array<string, array{name: string, values: list<string>}> lowercase key => original name + values */
-    private array $headers = [];
+    protected array $headers = [];
 
-    private bool $headersSent = false;
+    protected bool $headersSent = false;
 
     private bool $chunked = false;
 
-    private bool $sseMode = false;
+    protected bool $sseMode = false;
 
-    private bool $finished = false;
+    protected bool $finished = false;
 
     private bool $keepAlive;
 
@@ -116,7 +116,7 @@ final class ResponseWriter
         private readonly Connection $connection,
         private readonly float $writeTimeout = 30.0,
         bool $keepAlive = true,
-        private readonly bool $headRequest = false,
+        protected readonly bool $headRequest = false,
     ) {
         $this->keepAlive = $keepAlive;
     }
@@ -678,7 +678,7 @@ final class ResponseWriter
         return $head . "\r\n";
     }
 
-    private function isBodyForbidden(int $status): bool
+    protected function isBodyForbidden(int $status): bool
     {
         return ($status >= 100 && $status < 200) || $status === 204 || $status === 304;
     }
@@ -694,7 +694,7 @@ final class ResponseWriter
         return false;
     }
 
-    private static function formatSseEvent(mixed $event): string
+    protected static function formatSseEvent(mixed $event): string
     {
         if (is_string($event) || $event instanceof Stringable) {
             $data = (string) $event;
@@ -729,7 +729,7 @@ final class ResponseWriter
         return $buf === '' ? '' : $buf . "\n";
     }
 
-    private static function detectMimeType(string $filepath): string
+    protected static function detectMimeType(string $filepath): string
     {
         $ext = strtolower(pathinfo($filepath, PATHINFO_EXTENSION));
         if ($ext !== '' && isset(self::EXTENSION_MIME_TYPES[$ext])) {

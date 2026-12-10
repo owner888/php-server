@@ -65,6 +65,9 @@ final class TcpServer
     ) {
         $this->handler = $handler;
         $this->config = $config ?? new ServerConfig();
+        if ($this->config->tls !== null || $this->config->http2) {
+            throw new ServerError('TLS and HTTP/2 listener options require HttpServer');
+        }
         $this->onError = $onError;
         if (is_resource($sharedSocket)) {
             stream_set_blocking($sharedSocket, false);

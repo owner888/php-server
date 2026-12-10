@@ -53,6 +53,10 @@ final readonly class SupervisorConfig
                 writeTimeout: $server->writeTimeout,
                 idleTimeout: $server->idleTimeout,
                 drainTimeout: $server->drainTimeout,
+                http2: $server->http2,
+                maxConcurrentStreams: $server->maxConcurrentStreams,
+                tls: $server->tls,
+                streamFiberPoolSize: $server->streamFiberPoolSize,
             )
             : $server;
     }

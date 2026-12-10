@@ -16,7 +16,7 @@ final class ProcessDisplayAndServiceTest extends TestCase
     {
         $svc = ServiceDefinition::http(
             name: 'AI-HTTP-Server',
-            server: new ServerConfig(host: '0.0.0.0', port: 9527, reusePort: false),
+            server: new ServerConfig(host: '0.0.0.0', port: 9527, reusePort: false, http2: true, maxConcurrentStreams: 32),
             handler: static fn () => null,
             count: 4,
         );
@@ -25,6 +25,8 @@ final class ProcessDisplayAndServiceTest extends TestCase
         self::assertSame(4, $svc->count);
         self::assertNotNull($svc->server);
         self::assertTrue($svc->server->reusePort);
+        self::assertTrue($svc->server->http2);
+        self::assertSame(32, $svc->server->maxConcurrentStreams);
         self::assertSame('http://0.0.0.0:9527', $svc->listenDisplay());
     }
 

@@ -74,6 +74,10 @@ final readonly class ServiceDefinition
                     writeTimeout: $base->writeTimeout,
                     idleTimeout: $base->idleTimeout,
                     drainTimeout: $base->drainTimeout,
+                    http2: $base->http2,
+                    maxConcurrentStreams: $base->maxConcurrentStreams,
+                    tls: $base->tls,
+                    streamFiberPoolSize: $base->streamFiberPoolSize,
                 )
                 : $base;
         } else {
@@ -167,6 +171,11 @@ final readonly class ServiceDefinition
             ? "[{$this->server->host}]"
             : $this->server->host;
 
-        return "{$this->protocol}://{$host}:{$this->server->port}";
+        $scheme = $this->server->tls === null ? $this->protocol : match ($this->protocol) {
+            'http' => 'https',
+            'ws' => 'wss',
+            default => $this->protocol,
+        };
+        return "{$scheme}://{$host}:{$this->server->port}";
     }
 }

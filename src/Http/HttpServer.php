@@ -11,15 +11,17 @@ use Owner888\Async\Async;
 use Owner888\Async\Deferred;
 use Owner888\Async\Loop;
 use Owner888\Server\Connection;
+use Owner888\Server\Http\Http2\Frame as Http2Frame;
+use Owner888\Server\Http\Http2\Session as Http2Session;
 use Owner888\Server\ServerConfig;
 use Owner888\Server\ServerError;
 use Throwable;
 
 /**
- * Fiber-native asynchronous HTTP/1.1 server powered by `owner888/php-async`.
+ * Fiber-native HTTP server powered by `owner888/php-async`.
  *
- * Each accepted TCP connection runs inside its own Fiber handling Keep-Alive requests
- * sequentially with built-in backpressure, strict HTTP/1.1 framing checks, and graceful drain.
+ * The default HTTP/1.1 listener handles sequential Keep-Alive requests in one Fiber.
+ * With HTTP/2 enabled, cleartext prefaces or TLS ALPN select multiplexed request Fibers.
  */
 final class HttpServer
 {
@@ -281,6 +283,21 @@ final class HttpServer
 
     private function handleConnection(Connection $conn): void
     {
+        try {
+            if ($this->config->tls !== null) {
+                $negotiated = $conn->negotiateTls($this->config->tls, $this->config->http2);
+                $http2 = $this->config->http2 && $negotiated === 'h2';
+            } else {
+                $http2 = $this->config->http2 && $conn->hasPrefix(Http2Frame::PREFACE, $this->config->headerTimeout);
+            }
+        } catch (AbortError|ServerError) {
+            // Protocol detection and TLS negotiation are connection-local operations.
+            return;
+        }
+        if ($http2) {
+            new Http2Session($conn, $this->config, $this->handler, $this->reportError(...))->run();
+            return;
+        }
         $firstRequest = true;
         $emptyBody = RequestBody::empty();
         $headerTimeout = $this->config->headerTimeout;
@@ -429,7 +446,9 @@ final class HttpServer
     {
         set_error_handler(static fn (): bool => true);
         try {
-            fwrite($stream, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable");
+            if (!$this->config->http2 && $this->config->tls === null) {
+                fwrite($stream, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable");
+            }
             fclose($stream);
         } finally {
             restore_error_handler();

@@ -7,7 +7,7 @@ namespace Owner888\Server\Http;
 use Owner888\Async\AbortSignal;
 
 /**
- * Immutable HTTP/1.1 request passed to the server handler.
+ * Immutable HTTP request passed to the server handler.
  */
 final readonly class Request
 {
@@ -26,6 +26,7 @@ final readonly class Request
         public RequestBody $body,
         public string $remoteAddress,
         public AbortSignal $signal,
+        public string $scheme = 'http',
     ) {
     }
 

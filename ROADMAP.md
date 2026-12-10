@@ -109,7 +109,7 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
   - `bb8633d`: `FiberConnection` adapter bridging `Response`/`Chunk`/`ServerSentEvents`/`withFile()`.
   - `454f793`: `FiberKernel` bridging `Router`, `Middleware`, `StreamedResponse`, and `RequestLogger`.
   - `503bba7`: `FiberServer` (same-port HTTP + WebSocket + multi-process `ServerCli`) & `Application::fiberServerConfig()`.
-- Verification in `/Users/kaka/Development/owner/omniphp`:
+- Verification in the OmniPHP repository:
   - `composer validate --strict` → `./composer.json is valid`
   - `find src tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null` → exit `0`
   - `vendor/bin/phpunit` → **OK (78 tests, 264 assertions, 2 skipped)** in `0.931s`, including real-TCP `FiberConnectionTest`, `FiberKernelTest`, and `FiberServerTest` (HTTP + `owner888/php-http` WebSocket + 2-worker daemon CLI `start -d`/`reload`/`stop`).
@@ -150,3 +150,28 @@ Ordered milestones, concrete testable tasks, acceptance gates, and verified evid
 ### Evidence
 - Commits: `0fecc62` (`onPing`), `bb305cd` (`TcpServer` + `ServiceDefinition::tcp()`).
 - Verification: `composer validate --strict`, `php -l`, `vendor/bin/phpunit` → **OK (47 tests, 566 assertions)** in `1.831s`.
+
+---
+
+## M7 — Native HTTP/2 and TLS transport (`in progress`)
+
+- [x] Cleartext HTTP/2 prior-knowledge detection on the same listener as HTTP/1.1; existing HTTP/1.1-only mode remains the default.
+- [x] Native non-blocking TLS 1.2/1.3 handshake and ALPN negotiation, including HTTP/1.1 fallback.
+- [x] Reuse the `php-http` HPACK codecs and the shared Fiber scheduler. One reader per connection, independent stream handlers and serialized writes.
+- [x] Bound stream concurrency and header/body sizes; implement connection and stream flow control, cancellation, SETTINGS/PING and stream termination.
+- [x] Preserve the existing request/response handler API for ordinary HTTP and streaming responses; verify with real loopback clients.
+- [x] Bound read-only HPACK and validated bodyless request metadata reuse, plus an opt-in idle handler Fiber pool for applications with explicit request-state cleanup.
+- [x] Document the supported subset and limitations. HTTP/1.1 Upgrade, extended CONNECT and full graceful GOAWAY draining are follow-up work.
+- [ ] Expanded interoperability and performance comparison across HTTP/2 clients and platforms.
+
+### Acceptance gate
+
+Targeted loopback HTTP/2 tests for concurrent streams, request/response body flow control, streaming and HTTP/1.1 regression tests; `composer validate --strict` and PHP syntax checks must pass. HTTP/2 support remains opt-in until broader interoperability coverage is available.
+
+### Verification evidence
+
+- `composer test` (full PHPUnit suite including HTTP/2, HTTP/1.1, WebSocket, TCP, and multi-process supervisor tests) → **61 tests, 761 assertions** in `2.158s` (zero warnings, zero errors). Coverage includes fragmented cleartext prefaces, TLS ALPN with HTTP/1.1 fallback, TLS configuration cloning, multiplexing, streaming, distinct default Fibers and optional reusable Fibers with fresh request state.
+- The shared php-http HPACK and HTTP/2 client tests → **33 tests, 102 assertions**; HTTP/2 server tests also passed with the updated decoder.
+- `composer validate --strict` and PHP syntax checks passed. Real curl clients verified HTTP/1.1 and HTTP/2 over the same TLS listener with a trusted test certificate; an OmniPHP database endpoint also returned HTTP/2 200.
+- An OmniPHP v0.7.6 benchmark application using the local HTTP/2 implementation returned valid HTTP/2 responses for all five workload endpoints. A local oha fixed-request check (`--http2 -n 100000 -c 4 -p 16`) returned 100,000 HTTP 200 responses with no errors, approximately 114,829 requests/sec on Apple M5/PHP 8.6 JIT. The corresponding local HTTP/1.1 fixed-request checks returned 140,546 requests/sec with php-server v0.7.5 and 138,559 requests/sec with the updated implementation (`-n 100000 -c 64`, both zero errors). These are short implementation verification runs, not a statistical regression analysis or cross-framework performance comparison.
+- After the decoder, request metadata and handler Fiber optimizations, an OmniPHP HTTP/2 loopback run with `streamFiberPoolSize=16`, four connections and 16 concurrent streams per connection returned 1,742,781 HTTP 200 responses with no errors in a six-second measurement (290,307 RPS). Pooling remains opt-in for handlers with explicit Fiber-local cleanup.

@@ -36,12 +36,14 @@ final class SupervisorConfigAndPidFileTest extends TestCase
     public function testSupervisorConfigAutoEnablesReusePortForMultipleWorkers(): void
     {
         $cfg = new SupervisorConfig(
-            server: new ServerConfig(host: '127.0.0.1', port: 9527, reusePort: false),
+            server: new ServerConfig(host: '127.0.0.1', port: 9527, reusePort: false, http2: true, maxConcurrentStreams: 32),
             workers: 4,
         );
 
         self::assertSame(4, $cfg->workers);
         self::assertTrue($cfg->server->reusePort);
+        self::assertTrue($cfg->server->http2);
+        self::assertSame(32, $cfg->server->maxConcurrentStreams);
         self::assertFalse($cfg->daemonize);
         self::assertTrue($cfg->withDaemonize(true)->daemonize);
     }

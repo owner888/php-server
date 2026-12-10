@@ -1,6 +1,6 @@
 {
     "name": "owner888/php-server",
-    "description": "Fiber-native pure-PHP asynchronous HTTP/1.1 & WebSocket server powered by owner888/php-async and PHP 8.6 Io\\Poll.",
+    "description": "Fiber-native pure-PHP asynchronous HTTP/1.1, experimental HTTP/2 and WebSocket server powered by owner888/php-async and PHP 8.6 Io\\Poll.",
     "type": "library",
     "keywords": ["server", "http", "async", "fiber", "io-poll", "streaming", "sse", "websocket"],
     "license": "MIT",
@@ -13,10 +13,10 @@
     ],
     "require": {
         "php": ">=8.4",
-        "owner888/php-async": "^1.4.3"
+        "owner888/php-async": "^1.4.4",
+        "owner888/php-http": "^1.2.1"
     },
     "require-dev": {
-        "owner888/php-http": "^1.1",
         "phpunit/phpunit": "^11.0 || ^12.0"
     },
     "autoload": {

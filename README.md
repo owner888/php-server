@@ -1,6 +1,6 @@
 # owner888/php-server
 
-Zero-baggage, **Fiber-native** pure-PHP asynchronous HTTP/1.1 & WebSocket server powered by [`owner888/php-async`](https://github.com/owner888/php-async) and PHP 8.6 native `Io\Poll` (`epoll` / `kqueue`).
+Zero-baggage, **Fiber-native** pure-PHP asynchronous HTTP/1.1 & WebSocket server powered by [`owner888/php-async`](https://github.com/owner888/php-async) and PHP 8.6 native `Io\Poll` (`epoll` / `kqueue`). Opt-in native HTTP/2 supports multiplexed streams, cleartext prior knowledge and TLS ALPN on the same runtime.
 
 ## Vision
 
@@ -23,8 +23,40 @@ Modern PHP already has Fibers and native OS I/O polling (`Io\Poll` in PHP 8.6). 
 ### Non-Goals
 
 - **Not a full-stack web framework**: No Router, ORM, DI container, Template Engine, or Queue (those live in `omniphp/framework`).
-- **Not a public edge proxy**: TLS termination, WAF, HTTP/2 & HTTP/3 edge termination, and DDoS mitigation belong to Nginx/Caddy in front of `php-server`.
+- **Not a public edge proxy**: HTTP/3, WAF and DDoS mitigation belong to Nginx/Caddy in front of `php-server`. Native TLS and HTTP/2 are available for direct connections.
 - **No legacy PHP (< 8.4) or callback compatibility layers**.
+
+## Native HTTP/2 (experimental)
+
+Use `new ServerConfig(port: 8081, http2: true)` to enable HTTP/1.1 and HTTP/2 cleartext prior knowledge on the same listener. The HTTP/1.1-only listener remains the default. The same `Request` / `ResponseWriter` handler API serves JSON, request bodies, streaming, file downloads and SSE. HTTP/2 uses independent request Fibers and connection/stream flow control, with HPACK codecs supplied by `owner888/php-http`.
+
+```bash
+curl --http2-prior-knowledge http://127.0.0.1:8081/
+```
+
+`maxConcurrentStreams` limits simultaneous stream handlers per connection (default 100). `streamFiberPoolSize` optionally retains up to that many idle handler Fibers per connection (default 0). The default starts a fresh Fiber for every stream. Enable pooling only when the application explicitly clears Fiber-local state, including transactions, at request completion; Fiber identity is not a request identity in this mode. Each stream still receives its own request, response writer and cancellation signal.
+
+HTTP/1.1 Upgrade to h2c and HTTP/2 extended CONNECT (WebSocket) are not supported; ordinary WebSocket upgrades still use HTTP/1.1. Full graceful GOAWAY draining and additional interoperability testing remain in progress.
+
+### TLS and ALPN
+
+Configure TLS explicitly on a listener. It supports TLS 1.2/1.3 and advertises `h2,http/1.1` when HTTP/2 is enabled. Clients negotiate the protocol with ALPN; clients without ALPN use HTTP/1.1. Each `Request` exposes the negotiated transport through `protocolVersion` and `scheme`.
+
+```php
+use Owner888\Server\ServerConfig;
+use Owner888\Server\TlsConfig;
+
+$config = new ServerConfig(
+    port: 8443,
+    http2: true,
+    tls: new TlsConfig(
+        certificate: '/path/to/fullchain.pem',
+        privateKey: '/path/to/privkey.pem',
+    ),
+);
+```
+
+For a TLS listener, use `curl --http2 https://localhost:8443/` or `curl --http1.1 https://localhost:8443/` with a properly trusted certificate. Plaintext and TLS use separate listeners. The certificate configuration applies to `HttpServer`, not the generic `TcpServer`. HTTP/2 remains experimental; test interoperability and deployment behavior before using it as a public edge.
 
 ## Quick Start
 
