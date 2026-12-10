@@ -291,6 +291,92 @@ PHP;
         }
     }
 
+    public function testDaemonModeRetainsStdioDescriptorsWhenHandlerEchoes(): void
+    {
+        $port = $this->pickFreePort();
+        $pidPath = $this->tempDir . '/stdio.pid';
+        $logPath = $this->tempDir . '/stdio.log';
+        $script = $this->tempDir . '/stdio_entry.php';
+        $autoload = realpath(__DIR__ . '/../../vendor/autoload.php');
+
+        $phpCode = <<<PHP
+<?php
+declare(strict_types=1);
+require {$this->export($autoload)};
+
+use Owner888\\Server\\Http\\Request;
+use Owner888\\Server\\Http\\ResponseWriter;
+use Owner888\\Server\\Process\\ServerCli;
+use Owner888\\Server\\Process\\SupervisorConfig;
+use Owner888\\Server\\ServerConfig;
+
+\$config = new SupervisorConfig(
+    server: new ServerConfig(host: '127.0.0.1', port: {$port}, drainTimeout: 2.0),
+    workers: 2,
+    pidFile: {$this->export($pidPath)},
+    logFile: {$this->export($logPath)},
+);
+
+exit(ServerCli::run(
+    \$argv,
+    static function (Request \$req, ResponseWriter \$res): void {
+        \$res->json(['ok' => true, 'path' => \$req->path]);
+        echo "[HTTP] ACCESS_LOG_MARKER {\$req->path}\\n";
+    },
+    \$config,
+));
+PHP;
+        file_put_contents($script, $phpCode);
+
+        $exec = static function (string $cmd): array {
+            $output = [];
+            $code = 0;
+            exec($cmd . ' 2>&1', $output, $code);
+            return [$code, implode("\n", $output)];
+        };
+
+        try {
+            [$code, $out] = $exec('php ' . escapeshellarg($script) . ' start -d');
+            self::assertSame(0, $code, "start -d failed: {$out}");
+
+            // Send 10 sequential requests over a single Keep-Alive connection; if fd 1 were closed
+            // and reused by the client TCP socket, echo output would corrupt the HTTP stream.
+            $s = stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 3.0);
+            self::assertNotFalse($s);
+            stream_set_timeout($s, 3);
+            for ($i = 1; $i <= 10; $i++) {
+                $conn = $i === 10 ? 'close' : 'keep-alive';
+                fwrite($s, "GET /r{$i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: {$conn}\r\n\r\n");
+
+                $head = '';
+                while (!str_contains($head, "\r\n\r\n")) {
+                    $line = fgets($s, 4096);
+                    self::assertNotFalse($line, "EOF while reading headers for request #{$i}");
+                    $head .= $line;
+                }
+                self::assertStringStartsWith('HTTP/1.1 200 OK', $head, "Corrupted HTTP response on #{$i}: {$head}");
+                self::assertStringNotContainsString('ACCESS_LOG_MARKER', $head);
+                self::assertSame(1, preg_match('/Content-Length:\s*(\d+)/i', $head, $m));
+                $len = (int) $m[1];
+                $body = '';
+                while (strlen($body) < $len) {
+                    $chunk = fread($s, $len - strlen($body));
+                    self::assertNotFalse($chunk);
+                    self::assertNotSame('', $chunk);
+                    $body .= $chunk;
+                }
+                $decoded = json_decode($body, true);
+                self::assertSame(['ok' => true, 'path' => "/r{$i}"], $decoded);
+            }
+            fclose($s);
+
+            // Echo output must have landed in the daemon log file, not the TCP socket
+            self::assertStringContainsString('ACCESS_LOG_MARKER /r10', (string) file_get_contents($logPath));
+        } finally {
+            $exec('php ' . escapeshellarg($script) . ' stop');
+        }
+    }
+
     private function export(mixed $value): string
     {
         return var_export($value, true);

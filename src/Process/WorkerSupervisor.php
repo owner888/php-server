@@ -71,6 +71,9 @@ final class WorkerSupervisor
 
     private ?string $statusFile = null;
 
+    /** @var list<resource> Retained daemon stdio handles (fd 0/1/2) so PHP never GC-closes them */
+    private static array $stdioHandles = [];
+
     /**
      * @param ?Closure(Request, ResponseWriter): void $handler Single-service HTTP/WS handler (omit when passing `$services`)
      * @param ?Closure(int): void $onWorkerStart Called inside each worker after fork and before listen()
@@ -373,6 +376,9 @@ final class WorkerSupervisor
         pcntl_signal(SIGUSR1, SIG_IGN);
         pcntl_signal(SIGUSR2, SIG_IGN);
         pcntl_signal(SIGHUP, SIG_IGN);
+        if (defined('SIGPIPE')) {
+            pcntl_signal(SIGPIPE, SIG_IGN);
+        }
 
         $loop = Loop::get();
         $stopRequested = false;
@@ -630,6 +636,9 @@ final class WorkerSupervisor
         pcntl_signal(SIGUSR2, fn () => $this->requestStatusSnapshot());
         pcntl_signal(SIGHUP, fn () => $this->requestReload());
         pcntl_signal(SIGCHLD, static function (): void {});
+        if (defined('SIGPIPE')) {
+            pcntl_signal(SIGPIPE, SIG_IGN);
+        }
     }
 
     private function daemonizeProcess(): void
@@ -669,9 +678,15 @@ final class WorkerSupervisor
             fclose(STDERR);
         }
 
-        fopen('/dev/null', 'rb');
-        fopen($logTarget, 'ab');
-        fopen($logTarget, 'ab');
+        // Retain all three streams in a static property so PHP does not GC-close fd 0/1/2
+        // and allow accepted TCP client sockets to accidentally claim STDOUT (fd 1).
+        self::$stdioHandles = [];
+        foreach ([['/dev/null', 'rb'], [$logTarget, 'ab'], [$logTarget, 'ab']] as [$path, $mode]) {
+            $stream = fopen($path, $mode);
+            if (is_resource($stream)) {
+                self::$stdioHandles[] = $stream;
+            }
+        }
     }
 
     private function assertPosixExtensions(): void
