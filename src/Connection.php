@@ -144,7 +144,12 @@ final class Connection
                 $remaining = $this->remainingTimeout($deadline);
             }
 
-            $chunk = $this->readFromSocket(min(65536, $maxBytes - strlen($this->readBuffer) + $delimLen), $remaining, $signal);
+            $chunk = $this->readFromSocket(
+                min(65536, $maxBytes - strlen($this->readBuffer) + $delimLen),
+                $remaining,
+                $signal,
+                $deadline,
+            );
             if ($chunk === '') {
                 if ($this->readBuffer === '') {
                     return null;
@@ -297,10 +302,14 @@ final class Connection
     /**
      * Read directly from the non-blocking socket, suspending when no bytes are ready yet.
      */
-    private function readFromSocket(int $maxBytes, float $timeout, ?AbortSignal $signal): string
-    {
+    private function readFromSocket(
+        int $maxBytes,
+        float $timeout,
+        ?AbortSignal $signal,
+        ?float $precomputedDeadline = null,
+    ): string {
         $this->assertOpen();
-        $deadline = null;
+        $deadline = $precomputedDeadline;
 
         while (true) {
             $this->signal->throwIfAborted();

@@ -22,6 +22,31 @@ final class HttpParser
     /** Disallowed characters in request-target (0x00-0x20, 0x7F) */
     private const string TARGET_DISALLOWED = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\x7F";
 
+    /** Fast lowercase map for the most common HTTP/1.1 request header names */
+    private const array COMMON_HEADERS = [
+        'Host' => 'host',
+        'host' => 'host',
+        'User-Agent' => 'user-agent',
+        'user-agent' => 'user-agent',
+        'Accept' => 'accept',
+        'accept' => 'accept',
+        'Accept-Encoding' => 'accept-encoding',
+        'accept-encoding' => 'accept-encoding',
+        'Accept-Language' => 'accept-language',
+        'Connection' => 'connection',
+        'connection' => 'connection',
+        'Content-Length' => 'content-length',
+        'content-length' => 'content-length',
+        'Content-Type' => 'content-type',
+        'content-type' => 'content-type',
+        'Authorization' => 'authorization',
+        'Cookie' => 'cookie',
+        'Origin' => 'origin',
+        'Referer' => 'referer',
+        'Upgrade' => 'upgrade',
+        'Transfer-Encoding' => 'transfer-encoding',
+    ];
+
     /**
      * Parse the next HTTP/1.1 request from `$connection`.
      *
@@ -44,14 +69,9 @@ final class HttpParser
             return null;
         }
 
+        $totalLen = strlen($rawHeaders);
         $firstCrlf = strpos($rawHeaders, "\r\n");
-        if ($firstCrlf === false) {
-            $requestLine = $rawHeaders;
-            $headerBlock = '';
-        } else {
-            $requestLine = substr($rawHeaders, 0, $firstCrlf);
-            $headerBlock = substr($rawHeaders, $firstCrlf + 2);
-        }
+        $requestLine = $firstCrlf === false ? $rawHeaders : substr($rawHeaders, 0, $firstCrlf);
 
         if ($requestLine === '') {
             throw new ProtocolException(400, 'Empty request line');
@@ -82,23 +102,32 @@ final class HttpParser
             throw new ProtocolException(400, 'Malformed request line');
         }
 
+        // Zero-explode pointer-offset header parsing
         $headers = [];
-        if ($headerBlock !== '') {
-            foreach (explode("\r\n", $headerBlock) as $line) {
-                $colon = strpos($line, ':');
-                if ($colon === false || $colon === 0) {
+        if ($firstCrlf !== false) {
+            $pos = $firstCrlf + 2;
+            while ($pos < $totalLen) {
+                $lineEnd = strpos($rawHeaders, "\r\n", $pos);
+                if ($lineEnd === false) {
+                    $lineEnd = $totalLen;
+                }
+                $colon = strpos($rawHeaders, ':', $pos);
+                if ($colon === false || $colon >= $lineEnd || $colon === $pos) {
                     throw new ProtocolException(400, 'Malformed header line');
                 }
-                $name = substr($line, 0, $colon);
+                $nameLen = $colon - $pos;
+                $name = substr($rawHeaders, $pos, $nameLen);
                 // RFC 9110 token characters only (no whitespace before colon)
-                if (strspn($name, self::TOKEN_CHARS) !== $colon) {
+                if (strspn($name, self::TOKEN_CHARS) !== $nameLen) {
                     throw new ProtocolException(400, 'Invalid header name');
                 }
-                $value = trim(substr($line, $colon + 1), " \t");
+                $value = trim(substr($rawHeaders, $colon + 1, $lineEnd - $colon - 1), " \t");
                 if ($value !== '' && strcspn($value, self::HEADER_VALUE_CTL) !== strlen($value)) {
                     throw new ProtocolException(400, 'Invalid control character in header value');
                 }
-                $headers[strtolower($name)][] = $value;
+                $lower = self::COMMON_HEADERS[$name] ?? strtolower($name);
+                $headers[$lower][] = $value;
+                $pos = $lineEnd + 2;
             }
         }
 
