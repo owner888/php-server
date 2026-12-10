@@ -165,6 +165,10 @@ final class HttpServer
         }
         $this->listen();
         $this->acceptAbort = new AbortController();
+        $scheduler = Loop::scheduler();
+        if ($scheduler instanceof Loop && method_exists($scheduler, 'setStrictStreamValidation')) {
+            $scheduler->setStrictStreamValidation(false);
+        }
 
         try {
             while (!$this->stopping && $this->serverSocket !== null) {
