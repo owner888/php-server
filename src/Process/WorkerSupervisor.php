@@ -74,6 +74,9 @@ final class WorkerSupervisor
     /** @var list<resource> Retained daemon stdio handles (fd 0/1/2) so PHP never GC-closes them */
     private static array $stdioHandles = [];
 
+    /** @var array<int, resource> Shared listening sockets for Darwin multi-worker TCP load distribution */
+    private array $sharedSockets = [];
+
     /**
      * @param ?Closure(Request, ResponseWriter): void $handler Single-service HTTP/WS handler (omit when passing `$services`)
      * @param ?Closure(int): void $onWorkerStart Called inside each worker after fork and before listen()
@@ -178,6 +181,7 @@ final class WorkerSupervisor
 
         try {
             $this->installMasterSignals();
+            $this->prepareSharedSockets();
 
             foreach ($this->services as $serviceKey => $svc) {
                 for ($i = 0; $i < $svc->count; $i++) {
@@ -208,6 +212,7 @@ final class WorkerSupervisor
             $this->superviseLoop();
         } finally {
             $this->shutdownAllWorkers();
+            $this->closeSharedSockets();
             $this->removeStatusSnapshot();
             $this->pidFile?->release();
         }
@@ -328,7 +333,14 @@ final class WorkerSupervisor
 
         if ($pid === 0) {
             fclose($parentSock);
-            $this->runWorkerProcess($svc, $index, $childSock);
+            $sharedSocket = $this->sharedSockets[$serviceKey] ?? null;
+            foreach ($this->sharedSockets as $k => $sock) {
+                if ($k !== $serviceKey && is_resource($sock)) {
+                    @fclose($sock);
+                }
+            }
+            $this->sharedSockets = [];
+            $this->runWorkerProcess($svc, $index, $childSock, $sharedSocket);
             exit(0);
         }
 
@@ -366,8 +378,11 @@ final class WorkerSupervisor
         return $pid;
     }
 
-    /** @param resource $readySock */
-    private function runWorkerProcess(ServiceDefinition $svc, int $index, mixed $readySock): void
+    /**
+     * @param resource $readySock
+     * @param resource|null $sharedSocket
+     */
+    private function runWorkerProcess(ServiceDefinition $svc, int $index, mixed $readySock, mixed $sharedSocket = null): void
     {
         Loop::reset();
         ProcessDisplay::setProcessTitle("php-server: worker process {$svc->name} #{$index} {$svc->listenDisplay()}");
@@ -403,7 +418,7 @@ final class WorkerSupervisor
             }
 
             if ($svc->handler !== null) {
-                $server = new HttpServer($svc->handler, $svc->server ?? $this->config->server, $svc->onError);
+                $server = new HttpServer($svc->handler, $svc->server ?? $this->config->server, $svc->onError, $sharedSocket);
                 $server->listen();
 
                 fwrite($readySock, 'READY:' . getmypid() . "\n");
@@ -415,7 +430,7 @@ final class WorkerSupervisor
                     });
                 }
             } elseif ($svc->tcpHandler !== null) {
-                $server = new TcpServer($svc->tcpHandler, $svc->server ?? $this->config->server, $svc->onError);
+                $server = new TcpServer($svc->tcpHandler, $svc->server ?? $this->config->server, $svc->onError, $sharedSocket);
                 $server->listen();
 
                 fwrite($readySock, 'READY:' . getmypid() . "\n");
@@ -687,6 +702,56 @@ final class WorkerSupervisor
                 self::$stdioHandles[] = $stream;
             }
         }
+    }
+
+    /**
+     * On Darwin (macOS), BSD SO_REUSEPORT does not load-balance TCP connections across sockets,
+     * so multi-worker services share a single listening socket inherited across fork().
+     * On Linux, SO_REUSEPORT balances cleanly in kernel across per-worker sockets.
+     */
+    private function prepareSharedSockets(): void
+    {
+        if (PHP_OS_FAMILY !== 'Darwin') {
+            return;
+        }
+
+        foreach ($this->services as $serviceKey => $svc) {
+            if ($svc->count <= 1 || ($svc->handler === null && $svc->tcpHandler === null)) {
+                continue;
+            }
+            $serverCfg = $svc->server ?? $this->config->server;
+            $context = stream_context_create([
+                'socket' => [
+                    'backlog' => $serverCfg->backlog,
+                    'so_reuseaddr' => true,
+                ],
+            ]);
+            $errno = 0;
+            $errstr = '';
+            $socket = @stream_socket_server(
+                $serverCfg->bindUri(),
+                $errno,
+                $errstr,
+                STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+                $context,
+            );
+            if ($socket === false) {
+                $this->closeSharedSockets();
+                throw new ServerError("Failed to bind shared socket on {$serverCfg->bindUri()}: {$errstr}");
+            }
+            stream_set_blocking($socket, false);
+            $this->sharedSockets[$serviceKey] = $socket;
+        }
+    }
+
+    private function closeSharedSockets(): void
+    {
+        foreach ($this->sharedSockets as $sock) {
+            if (is_resource($sock)) {
+                @fclose($sock);
+            }
+        }
+        $this->sharedSockets = [];
     }
 
     private function assertPosixExtensions(): void

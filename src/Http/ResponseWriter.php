@@ -208,6 +208,28 @@ final class ResponseWriter
         if ($this->finished) {
             throw new LogicException('Response has already finished');
         }
+
+        // Fast path for the 99% single-header 200 OK API response (zero header map allocation)
+        if (
+            !$this->headersSent
+            && $this->headers === []
+            && !$this->headRequest
+            && ($status === null || $status === 200)
+            && $this->status === 200
+            && count($headers) === 1
+            && isset($headers['Content-Type'])
+            && is_string($headers['Content-Type'])
+            && strpbrk($headers['Content-Type'], "\r\n") === false
+        ) {
+            $len = strlen($body);
+            $conn = $this->keepAlive ? 'keep-alive' : 'close';
+            $out = "HTTP/1.1 200 OK\r\nContent-Type: {$headers['Content-Type']}\r\nContent-Length: {$len}\r\nConnection: {$conn}\r\n\r\n{$body}";
+            $this->headersSent = true;
+            $this->connection->write($out, $this->writeTimeout);
+            $this->finished = true;
+            return;
+        }
+
         if ($status !== null) {
             $this->status($status);
         }

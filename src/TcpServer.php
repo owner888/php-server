@@ -55,15 +55,29 @@ final class TcpServer
     /**
      * @param Closure(Connection, AbortSignal): void $handler Called in its own Fiber per accepted connection
      * @param ?Closure(Throwable, Connection): void $onError
+     * @param resource|null $sharedSocket Pre-bound listening socket shared across forked workers (e.g. Darwin multi-worker)
      */
     public function __construct(
         Closure $handler,
         ?ServerConfig $config = null,
         ?Closure $onError = null,
+        mixed $sharedSocket = null,
     ) {
         $this->handler = $handler;
         $this->config = $config ?? new ServerConfig();
         $this->onError = $onError;
+        if (is_resource($sharedSocket)) {
+            stream_set_blocking($sharedSocket, false);
+            $this->serverSocket = $sharedSocket;
+            $name = @stream_socket_get_name($sharedSocket, false);
+            if (is_string($name)) {
+                $this->boundAddress = $name;
+                $lastColon = strrpos($name, ':');
+                if ($lastColon !== false) {
+                    $this->boundPort = (int) substr($name, $lastColon + 1);
+                }
+            }
+        }
     }
 
     /**

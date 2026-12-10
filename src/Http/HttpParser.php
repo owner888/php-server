@@ -13,6 +13,15 @@ use Owner888\Server\ServerError;
  */
 final class HttpParser
 {
+    /** RFC 9110 token characters for header field names */
+    private const string TOKEN_CHARS = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    /** Disallowed control characters in header field values (0x00-0x08, 0x0A-0x1F, 0x7F) */
+    private const string HEADER_VALUE_CTL = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x7F";
+
+    /** Disallowed characters in request-target (0x00-0x20, 0x7F) */
+    private const string TARGET_DISALLOWED = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\x7F";
+
     /**
      * Parse the next HTTP/1.1 request from `$connection`.
      *
@@ -35,42 +44,62 @@ final class HttpParser
             return null;
         }
 
-        $lines = explode("\r\n", $rawHeaders);
-        $requestLine = array_shift($lines);
-        if ($requestLine === null || $requestLine === '') {
+        $firstCrlf = strpos($rawHeaders, "\r\n");
+        if ($firstCrlf === false) {
+            $requestLine = $rawHeaders;
+            $headerBlock = '';
+        } else {
+            $requestLine = substr($rawHeaders, 0, $firstCrlf);
+            $headerBlock = substr($rawHeaders, $firstCrlf + 2);
+        }
+
+        if ($requestLine === '') {
             throw new ProtocolException(400, 'Empty request line');
         }
 
-        // METHOD SP request-target SP HTTP/1.x
-        if (!preg_match('~^([A-Z]+)\s+([^\x00-\x20\x7f]+)\s+HTTP/(\d+)\.(\d+)$~', $requestLine, $matches)) {
+        // Fast RFC 9112 request-line parsing: METHOD SP request-target SP HTTP/1.x
+        $sp1 = strpos($requestLine, ' ');
+        $sp2 = strrpos($requestLine, ' ');
+        if ($sp1 === false || $sp2 === false || $sp1 === 0 || $sp2 <= $sp1 + 1) {
             throw new ProtocolException(400, 'Malformed request line');
         }
 
-        $method = $matches[1];
-        $target = $matches[2];
-        $major = $matches[3];
-        $minor = $matches[4];
-        if ($major !== '1' || ($minor !== '0' && $minor !== '1')) {
-            throw new ProtocolException(505, "Unsupported HTTP version HTTP/{$major}.{$minor}");
+        $method = substr($requestLine, 0, $sp1);
+        $target = trim(substr($requestLine, $sp1 + 1, $sp2 - $sp1 - 1), " \t");
+        $proto = substr($requestLine, $sp2 + 1);
+
+        if (!ctype_upper($method) || $target === '' || strcspn($target, self::TARGET_DISALLOWED) !== strlen($target)) {
+            throw new ProtocolException(400, 'Malformed request line');
         }
-        $protocolVersion = "{$major}.{$minor}";
+
+        if ($proto === 'HTTP/1.1') {
+            $protocolVersion = '1.1';
+        } elseif ($proto === 'HTTP/1.0') {
+            $protocolVersion = '1.0';
+        } elseif (preg_match('~^HTTP/(\d+)\.(\d+)$~', $proto, $vm)) {
+            throw new ProtocolException(505, "Unsupported HTTP version HTTP/{$vm[1]}.{$vm[2]}");
+        } else {
+            throw new ProtocolException(400, 'Malformed request line');
+        }
 
         $headers = [];
-        foreach ($lines as $line) {
-            $colon = strpos($line, ':');
-            if ($colon === false || $colon === 0) {
-                throw new ProtocolException(400, 'Malformed header line');
+        if ($headerBlock !== '') {
+            foreach (explode("\r\n", $headerBlock) as $line) {
+                $colon = strpos($line, ':');
+                if ($colon === false || $colon === 0) {
+                    throw new ProtocolException(400, 'Malformed header line');
+                }
+                $name = substr($line, 0, $colon);
+                // RFC 9110 token characters only (no whitespace before colon)
+                if (strspn($name, self::TOKEN_CHARS) !== $colon) {
+                    throw new ProtocolException(400, 'Invalid header name');
+                }
+                $value = trim(substr($line, $colon + 1), " \t");
+                if ($value !== '' && strcspn($value, self::HEADER_VALUE_CTL) !== strlen($value)) {
+                    throw new ProtocolException(400, 'Invalid control character in header value');
+                }
+                $headers[strtolower($name)][] = $value;
             }
-            $name = substr($line, 0, $colon);
-            // RFC 9110 token characters only (no whitespace before colon)
-            if (!preg_match('/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+$/', $name)) {
-                throw new ProtocolException(400, 'Invalid header name');
-            }
-            $value = trim(substr($line, $colon + 1), " \t");
-            if (preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value)) {
-                throw new ProtocolException(400, 'Invalid control character in header value');
-            }
-            $headers[strtolower($name)][] = $value;
         }
 
         if ($protocolVersion === '1.1' && !isset($headers['host'])) {

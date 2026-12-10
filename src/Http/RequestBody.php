@@ -39,9 +39,11 @@ final class RequestBody implements IteratorAggregate
         }
     }
 
+    private static ?self $emptyInstance = null;
+
     public static function empty(): self
     {
-        return new self(null, 0, false, 0, 0.0);
+        return self::$emptyInstance ??= new self(null, 0, false, 0, 0.0);
     }
 
     /** Create an in-memory request body from a string (for tests or synthetic requests). */

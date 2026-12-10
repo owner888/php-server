@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace Owner888\Server;
 
 use Closure;
+use Fiber;
 use Owner888\Async\AbortController;
 use Owner888\Async\AbortError;
 use Owner888\Async\AbortSignal;
+use Owner888\Async\AsyncError;
 use Owner888\Async\Deferred;
 use Owner888\Async\Loop;
+use Owner888\Async\Scheduler;
 use Throwable;
 
 /**
@@ -38,6 +41,20 @@ final class Connection
      * @var array<int, Closure(?Throwable): void>
      */
     private array $pendingSettles = [];
+
+    /** Persistent read watcher kept armed across Keep-Alive requests (zero kevent churn) */
+    private ?string $readWatcher = null;
+
+    private ?Scheduler $readWatcherLoop = null;
+
+    private ?Fiber $readFiber = null;
+
+    /** Reusable read timeout timer (avoids timer churn on every Keep-Alive request) */
+    private ?string $readTimer = null;
+
+    private float $readTimerAt = 0.0;
+
+    private float $readDeadline = 0.0;
 
     /** @param resource $stream */
     public function __construct(mixed $stream, ?string $remoteAddress = null)
@@ -101,24 +118,32 @@ final class Connection
         ?AbortSignal $signal = null,
     ): ?string {
         $delimLen = strlen($delimiter);
-        $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+        $deadline = null;
 
         while (true) {
-            $pos = strpos($this->readBuffer, $delimiter);
-            if ($pos !== false) {
-                if ($pos > $maxBytes) {
+            if ($this->readBuffer !== '') {
+                $pos = strpos($this->readBuffer, $delimiter);
+                if ($pos !== false) {
+                    if ($pos > $maxBytes) {
+                        throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
+                    }
+                    $line = substr($this->readBuffer, 0, $pos);
+                    $this->readBuffer = substr($this->readBuffer, $pos + $delimLen);
+                    return $line;
+                }
+
+                if (strlen($this->readBuffer) > $maxBytes) {
                     throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
                 }
-                $line = substr($this->readBuffer, 0, $pos);
-                $this->readBuffer = substr($this->readBuffer, $pos + $delimLen);
-                return $line;
             }
 
-            if (strlen($this->readBuffer) > $maxBytes) {
-                throw new ServerError("Frame exceeded limit of {$maxBytes} bytes");
+            if ($deadline === null) {
+                $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+                $remaining = $timeout;
+            } else {
+                $remaining = $this->remainingTimeout($deadline);
             }
 
-            $remaining = $this->remainingTimeout($deadline);
             $chunk = $this->readFromSocket(min(65536, $maxBytes - strlen($this->readBuffer) + $delimLen), $remaining, $signal);
             if ($chunk === '') {
                 if ($this->readBuffer === '') {
@@ -179,7 +204,7 @@ final class Connection
         $this->assertOpen();
         $total = strlen($data);
         $offset = 0;
-        $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+        $deadline = null;
 
         while ($offset < $total) {
             $this->signal->throwIfAborted();
@@ -187,11 +212,11 @@ final class Connection
             $this->assertOpen();
 
             $slice = $offset === 0 ? $data : substr($data, $offset);
-            [$written, $warning] = self::capturingWarnings(
-                fn () => fwrite($this->stream, $slice),
-            );
+            $written = @fwrite($this->stream, $slice);
 
             if ($written === false) {
+                $err = error_get_last();
+                $warning = is_array($err) ? (string) ($err['message'] ?? '') : '';
                 $reason = $warning !== '' ? "Write failed: {$warning}" : 'Write failed';
                 $this->close($reason);
                 throw new ServerError($reason);
@@ -199,6 +224,9 @@ final class Connection
 
             if ($written > 0) {
                 $offset += $written;
+                if ($offset >= $total) {
+                    return;
+                }
                 if ($timeout > 0.0) {
                     $deadline = microtime(true) + $timeout;
                 }
@@ -211,7 +239,12 @@ final class Connection
                 throw new ServerError('Connection closed by peer');
             }
 
-            $remaining = $this->remainingTimeout($deadline);
+            if ($deadline === null) {
+                $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+                $remaining = $timeout;
+            } else {
+                $remaining = $this->remainingTimeout($deadline);
+            }
             $this->awaitReady(true, $remaining, $signal);
         }
     }
@@ -226,12 +259,32 @@ final class Connection
     {
         $this->abortController->abort($reason);
 
+        // Cancel persistent read watcher & reusable timer BEFORE closing the stream
+        if ($this->readWatcher !== null && $this->readWatcherLoop !== null) {
+            $this->readWatcherLoop->cancel($this->readWatcher);
+            $this->readWatcher = null;
+        }
+        if ($this->readTimer !== null && $this->readWatcherLoop !== null) {
+            $this->readWatcherLoop->cancel($this->readTimer);
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+        }
+        $this->readWatcherLoop = null;
+
+        // Wake any Fiber currently suspended on the persistent read fast path
+        $readFiber = $this->readFiber;
+        $this->readFiber = null;
+        $this->readDeadline = 0.0;
+
         // Cancel all watchers and wake suspended Fibers BEFORE closing the stream
         $settles = $this->pendingSettles;
         $this->pendingSettles = [];
         $error = new ServerError($reason);
         foreach ($settles as $settle) {
             $settle($error);
+        }
+        if ($readFiber !== null && $readFiber->isSuspended()) {
+            $readFiber->throw($error);
         }
 
         if ($this->stream !== null) {
@@ -247,18 +300,18 @@ final class Connection
     private function readFromSocket(int $maxBytes, float $timeout, ?AbortSignal $signal): string
     {
         $this->assertOpen();
-        $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+        $deadline = null;
 
         while (true) {
             $this->signal->throwIfAborted();
             $signal?->throwIfAborted();
             $this->assertOpen();
 
-            [$data, $warning] = self::capturingWarnings(
-                fn () => fread($this->stream, $maxBytes),
-            );
+            $data = @fread($this->stream, $maxBytes);
 
             if ($data === false) {
+                $err = error_get_last();
+                $warning = is_array($err) ? (string) ($err['message'] ?? '') : '';
                 $reason = $warning !== '' ? "Read failed: {$warning}" : 'Read failed';
                 $this->close($reason);
                 throw new ServerError($reason);
@@ -273,9 +326,111 @@ final class Connection
                 return '';
             }
 
-            $remaining = $this->remainingTimeout($deadline);
-            $this->awaitReady(false, $remaining, $signal);
+            if ($deadline === null) {
+                $deadline = $timeout > 0.0 ? microtime(true) + $timeout : 0.0;
+                $remaining = $timeout;
+            } else {
+                $remaining = $this->remainingTimeout($deadline);
+            }
+            if ($signal === null) {
+                $this->awaitReadableFast($remaining, $deadline);
+            } else {
+                $this->awaitReady(false, $remaining, $signal);
+            }
         }
+    }
+
+    /**
+     * Zero-allocation persistent-watcher read suspend used on Keep-Alive hot paths.
+     * Keeps one `onReadable` registration + reusable timeout timer for the connection lifetime.
+     */
+    private function awaitReadableFast(float $timeout, float $deadline): void
+    {
+        $this->assertOpen();
+        $fiber = Fiber::getCurrent();
+        if ($fiber === null) {
+            throw new AsyncError('Connection::read() must be called inside a coroutine');
+        }
+
+        $loop = Loop::scheduler();
+        if ($this->readWatcherLoop !== $loop) {
+            $this->readWatcher = null;
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+            $this->readWatcherLoop = $loop;
+        }
+
+        if ($this->readWatcher === null) {
+            $this->readWatcher = $loop->onReadable($this->stream, function () use ($loop): void {
+                $waiter = $this->readFiber;
+                if ($waiter === null) {
+                    // Self-disarm if unread pipelined bytes arrive while handler is busy (prevents level-triggered spin)
+                    if ($this->readWatcher !== null) {
+                        $loop->cancel($this->readWatcher);
+                        $this->readWatcher = null;
+                    }
+                    return;
+                }
+                $this->readFiber = null;
+                $this->readDeadline = 0.0;
+                if ($waiter->isSuspended()) {
+                    $waiter->resume();
+                }
+            });
+        }
+
+        if ($timeout > 0.0) {
+            $this->readDeadline = $deadline;
+            // Only arm or shorten the reusable timer; never churn timers on every Keep-Alive request
+            if ($this->readTimer === null || $deadline < $this->readTimerAt) {
+                if ($this->readTimer !== null) {
+                    $loop->cancel($this->readTimer);
+                    $this->readTimer = null;
+                }
+                $this->armReadTimer($loop, $timeout, $deadline);
+            }
+        } else {
+            $this->readDeadline = 0.0;
+        }
+
+        $this->readFiber = $fiber;
+        if ($loop instanceof Loop) {
+            $loop->noteSuspend();
+        }
+        try {
+            Fiber::suspend();
+        } finally {
+            $this->readFiber = null;
+            $this->readDeadline = 0.0;
+            if ($loop instanceof Loop) {
+                $loop->noteResume();
+            }
+        }
+    }
+
+    private function armReadTimer(Scheduler $loop, float $delay, float $targetAt): void
+    {
+        $this->readTimerAt = $targetAt;
+        $this->readTimer = $loop->delay($delay, function () use ($loop): void {
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+            $waiter = $this->readFiber;
+            if ($waiter === null || $this->readDeadline <= 0.0) {
+                return;
+            }
+            $now = microtime(true);
+            $remaining = $this->readDeadline - $now;
+            if ($remaining > 0.001) {
+                // Connection was active since timer was armed; re-arm for actual remaining deadline
+                $this->armReadTimer($loop, $remaining, $this->readDeadline);
+                return;
+            }
+            $this->readFiber = null;
+            $this->readDeadline = 0.0;
+            if ($waiter->isSuspended()) {
+                $waiter->throw(new ServerError('Connection I/O timed out'));
+            }
+        });
     }
 
     private function awaitReady(bool $forWriting, float $timeout, ?AbortSignal $signal): void
@@ -285,7 +440,6 @@ final class Connection
         $deferred = new Deferred();
         $watcher = null;
         $timer = null;
-        $connAbortListener = null;
         $extAbortListener = null;
 
         $key = spl_object_id($deferred);
@@ -297,7 +451,6 @@ final class Connection
             $signal,
             &$watcher,
             &$timer,
-            &$connAbortListener,
             &$extAbortListener,
         ): void {
             if ($deferred->isComplete()) {
@@ -309,9 +462,6 @@ final class Connection
             }
             if ($timer !== null) {
                 $loop->cancel($timer);
-            }
-            if ($connAbortListener !== null) {
-                $this->signal->removeListener($connAbortListener);
             }
             if ($extAbortListener !== null && $signal !== null) {
                 $signal->removeListener($extAbortListener);
@@ -339,7 +489,6 @@ final class Connection
             ));
         }
 
-        $connAbortListener = $this->signal->onAbort(static fn (string $reason) => $settle(new AbortError($reason)));
         if ($signal !== null) {
             $extAbortListener = $signal->onAbort(static fn (string $reason) => $settle(new AbortError($reason)));
         }
