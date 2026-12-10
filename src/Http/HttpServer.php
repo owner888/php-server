@@ -338,12 +338,14 @@ final class HttpServer
             }
 
             // Ensure any unread request body does not desync the next Keep-Alive request
-            try {
-                if (!$request->body->drain()) {
+            if (!$request->body->isConsumed()) {
+                try {
+                    if (!$request->body->drain()) {
+                        return;
+                    }
+                } catch (Throwable) {
                     return;
                 }
-            } catch (Throwable) {
-                return;
             }
         }
     }

@@ -61,7 +61,11 @@ final readonly class Request
 
     public function keepAlive(): bool
     {
-        $connection = strtolower(implode(',', $this->headerValues('connection')));
+        if (!isset($this->headers['connection'])) {
+            return $this->protocolVersion !== '1.0';
+        }
+        $values = $this->headers['connection'];
+        $connection = strtolower(count($values) === 1 ? $values[0] : implode(',', $values));
         if ($this->protocolVersion === '1.0') {
             return str_contains($connection, 'keep-alive');
         }
